@@ -1,0 +1,95 @@
+/// The evidence model every Fast-rea analysis answers in.
+///
+/// An answer is never a bare sentence: it is a [[Finding]] whose [[Certainty]] says what kind of
+/// statement it is. `Observed` is something read out of the artifact bytes, `Derived` is computed
+/// from observations by a rule this project owns, `Hypothesis` is a guess that needs a human or a
+/// further tool to confirm, and `Unsupported` records a question Fast-rea cannot answer with the
+/// inputs or providers available. Nothing in this project may report a `Hypothesis` as `Observed`.
+namespace fastrea.evidence
+
+/// How far a finding can be trusted.
+@derive(Eq, Show)
+pub enum Certainty {
+    /// Read directly out of the artifact bytes.
+    Observed
+    /// Computed from observed facts by a documented rule.
+    Derived
+    /// A guess that has not been confirmed.
+    Hypothesis
+    /// The question cannot be answered with what is available.
+    Unsupported
+}
+
+/// One statement of an analysis result, with the evidence class it belongs to.
+@derive(Eq, Show)
+pub struct Finding {
+    /// What the analysis says, in one line.
+    pub claim: str
+    /// Which evidence class the claim belongs to.
+    pub certainty: Certainty
+    /// The observation behind the claim: the offset, the field, the file or the reason it is
+    /// unsupported. Never empty.
+    pub detail: str
+}
+
+/// A finding read directly out of the artifact bytes.
+pub fn observed(claim: str, detail: str) -> Finding {
+    Finding { claim: claim.clone(), certainty: .Observed, detail: detail.clone() }
+}
+
+/// A finding computed from observed facts by a documented rule.
+pub fn derived(claim: str, detail: str) -> Finding {
+    Finding { claim: claim.clone(), certainty: .Derived, detail: detail.clone() }
+}
+
+/// A guess that still needs confirmation.
+pub fn hypothesis(claim: str, detail: str) -> Finding {
+    Finding { claim: claim.clone(), certainty: .Hypothesis, detail: detail.clone() }
+}
+
+/// A question this analysis cannot answer, with the reason.
+pub fn unsupported(claim: str, detail: str) -> Finding {
+    Finding { claim: claim.clone(), certainty: .Unsupported, detail: detail.clone() }
+}
+
+/// The label a report prints for `c`.
+pub fn certainty_label(c: Certainty) -> str {
+    match c {
+        .Observed => "observed"
+        .Derived => "derived"
+        .Hypothesis => "hypothesis"
+        .Unsupported => "unsupported"
+    }
+}
+
+/// The count of findings of one evidence class in `findings`.
+pub fn count(findings: Vec<Finding>, c: Certainty) -> u64 {
+    let n: u64 = 0
+    for f in findings {
+        if f.certainty == c { n += 1u64 }
+    }
+    n
+}
+
+test "each constructor sets its own certainty" {
+    assert observed("a", "b").certainty == .Observed
+    assert derived("a", "b").certainty == .Derived
+    assert hypothesis("a", "b").certainty == .Hypothesis
+    assert unsupported("a", "b").certainty == .Unsupported
+    assert certainty_label(.Observed) == "observed"
+    assert certainty_label(.Unsupported) == "unsupported"
+}
+
+test "count separates observed findings from the rest" {
+    let findings: Vec<Finding> = [
+        observed("format is ELF", "magic 7f 45 4c 46 at 0"),
+        observed("entry is 0x401000", "e_entry at 24"),
+        derived("likely a dynamically linked program", "DT_NEEDED entries present"),
+        hypothesis("uses zlib", "the string zlib appears in the image"),
+        unsupported("no call graph", "no disassembler provider is available"),
+    ]
+    assert count(findings, .Observed) == 2u64
+    assert count(findings, .Derived) == 1u64
+    assert count(findings, .Hypothesis) == 1u64
+    assert count(findings, .Unsupported) == 1u64
+}

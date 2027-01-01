@@ -1,0 +1,6 @@
+Package {
+    name: "fastrea"
+    version: "0.1.0"
+    entry: "fastrea.cli.main"
+    deps: [Dep { name: "binfmt", source: .Blood }]
+}

@@ -1,0 +1,250 @@
+/// Native artifact analysis: what an executable image says about itself.
+///
+/// ELF64 and Mach-O 64 are read through the pure-Blood `binfmt` package, which checks every bound
+/// and answers `None` on a malformed image. PE32/PE32+ has a small header reader here, because
+/// `binfmt` only validates PE. Nothing in this module runs, loads or writes the artifact.
+namespace fastrea.analysis
+
+/// One section or segment of a native image.
+@derive(Eq, Show)
+pub struct SectionInfo {
+    /// Section name, or `-` when the image does not name it.
+    pub name: str
+    /// Virtual address of the section, as recorded in the image.
+    pub addr: u64
+    /// Size in bytes, as recorded in the image.
+    pub size: u64
+}
+
+/// What a native image reports about itself, with no interpretation added.
+@derive(Eq, Show)
+pub struct NativeSummary {
+    /// `ELF`, `Mach-O` or `PE`.
+    pub format: str
+    /// Architecture name, e.g. `x86-64`, `arm64`, or `unknown (N)` for an unrecognised code.
+    pub arch: str
+    /// Width in bits: 32 or 64.
+    pub bits: u32
+    /// Entry point: `e_entry` for ELF, the image offset for Mach-O, the entry RVA for PE.
+    pub entry: u64
+    /// Sections in image order.
+    pub sections: Vec<SectionInfo>
+    /// Shared objects / DLLs the image says it needs.
+    pub imports: Vec<str>
+    /// Program interpreter path (ELF `PT_INTERP`), or `-` when the image has none.
+    pub interpreter: str
+}
+
+/// The ELF `e_machine` value as a name.
+pub fn elf_machine_name(machine: u16) -> str {
+    match machine {
+        3u16 => "i386"
+        8u16 => "mips"
+        20u16 => "powerpc"
+        40u16 => "arm"
+        62u16 => "x86-64"
+        183u16 => "arm64"
+        243u16 => "riscv"
+        _ => "unknown (${machine})"
+    }
+}
+
+/// The ELF `e_type` value as a name.
+pub fn elf_type_name(kind: u16) -> str {
+    match kind {
+        1u16 => "relocatable object"
+        2u16 => "executable"
+        3u16 => "shared object or PIE"
+        4u16 => "core file"
+        _ => "unknown (${kind})"
+    }
+}
+
+/// The PE `Machine` value as a name.
+pub fn pe_machine_name(machine: u16) -> str {
+    match machine {
+        0x14cu16 => "i386"
+        0x8664u16 => "x86-64"
+        0xaa64u16 => "arm64"
+        0x1c0u16 => "arm"
+        _ => "unknown (${machine})"
+    }
+}
+
+/// The Mach-O `cputype` value as a name.
+pub fn macho_cpu_name(cpu: u32) -> str {
+    match cpu {
+        0x0100_0007u32 => "x86-64"
+        0x0100_000Cu32 => "arm64"
+        7u32 => "i386"
+        12u32 => "arm"
+        _ => "unknown (${cpu})"
+    }
+}
+
+/// Reads an ELF64 image through `binfmt`.
+fn summarize_elf(bytes: [u8]) -> Option<NativeSummary> {
+    let parsed: Option<binfmt.Elf64File> = binfmt.parse_elf64(bytes)
+    let .Some(file) = parsed else { return .None }
+    let sections: Vec<SectionInfo> = []
+    let count: u64 = file.shdrs.len()
+    loop (i: u64 = 0u64) {
+        if i >= count { break }
+        let sh: binfmt.Shdr = file.shdrs[i]
+        let name: str = binfmt.section_name(bytes, file, i) ?? "-"
+        sections.push(SectionInfo { name: name.clone(), addr: sh.sh_addr, size: sh.sh_size })
+        continue(i + 1u64)
+    }
+    let imports: Vec<str> = []
+    let info: Option<binfmt.DynamicInfo> = binfmt.dynamic_info(bytes, file)
+    if info is .Some(dynamic) {
+        for name in dynamic.needed {
+            imports.push(name.clone())
+        }
+    }
+    let interp: str = binfmt.interp(bytes, file) ?? "-"
+    .Some(NativeSummary {
+        format: "ELF".clone(),
+        arch: elf_machine_name(file.ehdr.e_machine).clone(),
+        bits: 64u32,
+        entry: file.ehdr.e_entry,
+        sections: sections.clone(),
+        imports: imports.clone(),
+        interpreter: interp.clone(),
+    })
+}
+
+/// Reads a Mach-O 64 image through `binfmt`.
+fn summarize_macho(bytes: [u8]) -> Option<NativeSummary> {
+    let parsed: Option<binfmt.Mach64File> = binfmt.parse_macho64(bytes)
+    let .Some(file) = parsed else { return .None }
+    let sections: Vec<SectionInfo> = []
+    for s in file.sections {
+        sections.push(SectionInfo { name: binfmt.macho_name(s.sectname).clone(), addr: s.addr, size: s.size })
+    }
+    let imports: Vec<str> = binfmt.linked_dylibs(file)
+    let entry: u64 = file.entryoff ?? 0u64
+    .Some(NativeSummary {
+        format: "Mach-O".clone(),
+        arch: macho_cpu_name(file.header.cputype).clone(),
+        bits: 64u32,
+        entry: entry,
+        sections: sections.clone(),
+        imports: imports.clone(),
+        interpreter: "-".clone(),
+    })
+}
+
+/// Reads the PE32/PE32+ header and section table.
+fn summarize_pe(bytes: [u8]) -> Option<NativeSummary> {
+    if !fastrea.core.starts_with(bytes, [0x4du8, 0x5au8]) { return .None }
+    let lfanew: Option<u32> = fastrea.core.u32_le(bytes, 0x3cu64)
+    let .Some(pe_at) = lfanew.map { move x => x.to_u64() } else { return .None }
+    if !fastrea.core.matches_at(bytes, pe_at, [0x50u8, 0x45u8, 0x00u8, 0x00u8]) { return .None }
+    let machine: Option<u16> = fastrea.core.u16_le(bytes, pe_at + 4u64)
+    let n_sections: Option<u16> = fastrea.core.u16_le(bytes, pe_at + 6u64)
+    let opt_size: Option<u16> = fastrea.core.u16_le(bytes, pe_at + 20u64)
+    let (.Some(machine_code), .Some(section_count), .Some(optional_size)) = (machine, n_sections, opt_size)
+    else { return .None }
+    let opt_at: Option<u64> = fastrea.core.checked_add(pe_at, 24u64)
+    let .Some(optional_at) = opt_at else { return .None }
+    let magic: Option<u16> = fastrea.core.u16_le(bytes, optional_at)
+    let .Some(optional_magic) = magic else { return .None }
+    let bits: u32 = if optional_magic == 0x20bu16 { 64u32 } else { 32u32 }
+    let entry_rva: Option<u32> = fastrea.core.u32_le(bytes, optional_at + 16u64)
+    let .Some(entry) = entry_rva else { return .None }
+    let table_at: Option<u64> = fastrea.core.checked_add(optional_at, optional_size.to_u64())
+    let .Some(section_table) = table_at else { return .None }
+    let sections: Vec<SectionInfo> = []
+    loop (i: u64 = 0u64) {
+        if i >= section_count.to_u64() { break }
+        let at: u64 = section_table + i * 40u64
+        let name_span: Option<[u8]> = fastrea.core.span(bytes, at, 8u64)
+        let .Some(raw_name) = name_span else { break }
+        let name: str = fastrea.core.ascii_prefix(raw_name, 8u64)
+        let vaddr: Option<u32> = fastrea.core.u32_le(bytes, at + 12u64)
+        let vsize: Option<u32> = fastrea.core.u32_le(bytes, at + 8u64)
+        let (.Some(virtual_address), .Some(virtual_size)) = (vaddr, vsize) else { break }
+        sections.push(SectionInfo {
+            name: if name.len() == 0u64 { "-".clone() } else { name.clone() },
+            addr: virtual_address.to_u64(),
+            size: virtual_size.to_u64(),
+        })
+        continue(i + 1u64)
+    }
+    .Some(NativeSummary {
+        format: "PE".clone(),
+        arch: pe_machine_name(machine_code).clone(),
+        bits: bits,
+        entry: entry.to_u64(),
+        sections: sections.clone(),
+        imports: [],
+        interpreter: "-".clone(),
+    })
+}
+
+/// Summarises a native image, or answers `None` when the bytes are not a native image this
+/// project can read (including Mach-O 32-bit and universal containers, which are refused rather
+/// than half-read).
+pub fn summarize(bytes: [u8]) -> Option<NativeSummary> {
+    let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
+    match id.format {
+        "ELF" => summarize_elf(bytes)
+        "Mach-O" => summarize_macho(bytes)
+        "PE" => summarize_pe(bytes)
+        _ => .None
+    }
+}
+
+/// A minimal little-endian ELF64 header with no sections and no program headers, for tests.
+pub fn elf64_header_fixture(machine: u16, entry: u64) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    b.set(0u64, 0x7fu8)
+    b.set(1u64, 0x45u8)
+    b.set(2u64, 0x4cu8)
+    b.set(3u64, 0x46u8)
+    b.set(4u64, 2u8)
+    b.set(5u64, 1u8)
+    b.set(6u64, 1u8)
+    b.put_u16_le(16u64, 2u16)
+    b.put_u16_le(18u64, machine)
+    b.put_u32_le(20u64, 1u32)
+    b.put_u64_le(24u64, entry)
+    b.put_u16_le(52u64, 64u16)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "summarises a minimal ELF64 header" {
+    let bytes: Vec<u8> = elf64_header_fixture(62u16, 0x401000u64)
+    let summary: Option<NativeSummary> = summarize(bytes.view_of())
+    assert summary is .Some(_)
+    let .Some(s) = summary else { return }
+    assert s.format == "ELF"
+    assert s.arch == "x86-64"
+    assert s.bits == 64u32
+    assert s.entry == 0x401000u64
+    assert s.sections.len() == 0u64
+    assert s.imports.len() == 0u64
+    assert s.interpreter == "-"
+    assert elf_type_name(2u16) == "executable"
+}
+
+test "refuses a truncated ELF image instead of guessing" {
+    let bytes: Vec<u8> = elf64_header_fixture(183u16, 0u64)
+    let short: Vec<u8> = bytes.slice(0u64, 40u64)
+    assert summarize(short.view_of()) is .None
+}
+
+test "refuses inputs that are not native images" {
+    let text: Vec<u8> = std.bytes.of_str("hello")
+    assert summarize(text.view_of()) is .None
+    let empty: [u8] = []
+    assert summarize(empty) is .None
+}
+
+test "machine and type names cover the common codes and say unknown otherwise" {
+    assert elf_machine_name(183u16) == "arm64"
+    assert elf_machine_name(999u16).starts_with("unknown")
+    assert pe_machine_name(0x8664u16) == "x86-64"
+    assert macho_cpu_name(0x0100_000Cu32) == "arm64"
+}

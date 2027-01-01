@@ -1,0 +1,89 @@
+/// Report rendering: a Fast-rea result as Markdown or as JSON.
+///
+/// Every rendered finding carries its certainty, so a reader can tell an observed byte from a
+/// hypothesis. The renderer never drops a finding and never re-words one.
+namespace fastrea.reports
+
+/// The Markdown report for `title` and `findings`, with a count per certainty at the top.
+pub fn markdown(title: str, findings: Vec<fastrea.evidence.Finding>) -> str {
+    let out: str = "# $title\n\n"
+    out.push("Findings: ")
+    out.push("${findings.len()} total, ")
+    out.push("${fastrea.evidence.count(findings, .Observed)} observed, ")
+    out.push("${fastrea.evidence.count(findings, .Derived)} derived, ")
+    out.push("${fastrea.evidence.count(findings, .Hypothesis)} hypothesis, ")
+    out.push("${fastrea.evidence.count(findings, .Unsupported)} unsupported.\n\n")
+    out.push("| Certainty | Finding | Evidence |\n")
+    out.push("| --- | --- | --- |\n")
+    for f in findings {
+        out.push("| ${fastrea.evidence.certainty_label(f.certainty)} | ")
+        out.push(escape_cell(f.claim))
+        out.push(" | ")
+        out.push(escape_cell(f.detail))
+        out.push(" |\n")
+    }
+    out
+}
+
+/// A Markdown table cell: pipes and newlines would break the row, so they are escaped.
+fn escape_cell(text: str) -> str {
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= text.len() { break }
+        let b: u8 = text.byte(i)
+        if b == 124u8 { out.push("\\|") }
+        else if b == 10u8 { out.push(" ") }
+        else { out.push_byte(b) }
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// One finding as a JSON object.
+pub fn finding_json(f: fastrea.evidence.Finding) -> str {
+    let keys: Vec<str> = ["claim", "certainty", "detail"]
+    let values: Vec<str> = [
+        fastrea.core.quote(f.claim),
+        fastrea.core.quote(fastrea.evidence.certainty_label(f.certainty)),
+        fastrea.core.quote(f.detail),
+    ]
+    fastrea.core.object(keys, values)
+}
+
+/// The JSON result for a tool: `{"tool":..,"path":..,"ok":..,"findings":[..]}`.
+pub fn result_json(tool: str, path: str, findings: Vec<fastrea.evidence.Finding>) -> str {
+    let items: Vec<str> = []
+    for f in findings {
+        items.push(finding_json(f))
+    }
+    let keys: Vec<str> = ["tool", "path", "ok", "findings"]
+    let values: Vec<str> = [
+        fastrea.core.quote(tool),
+        fastrea.core.quote(path),
+        "true".clone(),
+        fastrea.core.array(items),
+    ]
+    fastrea.core.object(keys, values)
+}
+
+test "markdown counts every certainty and escapes table cells" {
+    let findings: Vec<fastrea.evidence.Finding> = [
+        fastrea.evidence.observed("format is ELF", "magic at 0"),
+        fastrea.evidence.unsupported("call graph", "no disassembler provider"),
+        fastrea.evidence.hypothesis("uses zlib", "string zlib | present"),
+    ]
+    let md: str = markdown("demo", findings)
+    assert md.starts_with("# demo\n\n")
+    assert md.contains("3 total, 1 observed, 0 derived, 1 hypothesis, 1 unsupported")
+    assert md.contains("| observed | format is ELF | magic at 0 |")
+    assert md.contains("string zlib \\| present")
+}
+
+test "result_json carries the tool, the path and every finding" {
+    let findings: Vec<fastrea.evidence.Finding> = [fastrea.evidence.observed("a\"b", "c\nd")]
+    let json: str = result_json("inspect_artifact", "bin/true", findings)
+    assert json.starts_with("{\"tool\":\"inspect_artifact\",\"path\":\"bin/true\",\"ok\":true,\"findings\":[")
+    assert json.contains("\"claim\":\"a\\\"b\"")
+    assert json.contains("\"certainty\":\"observed\"")
+    assert json.contains("\"detail\":\"c\\nd\"")
+}

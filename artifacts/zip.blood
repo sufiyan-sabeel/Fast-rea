@@ -1,0 +1,199 @@
+/// A bounds-checked reader for the ZIP central directory.
+///
+/// ZIP is the container behind APK, JAR and office documents, so Fast-rea reads it once here and
+/// every container analysis builds on this list. Only the central directory is read: no entry is
+/// decompressed, no path is ever opened, and a malformed archive answers `None`.
+namespace fastrea.artifacts
+
+/// One entry of the central directory.
+@derive(Eq, Show)
+pub struct ZipEntry {
+    /// The entry name as stored (a `/`-separated path inside the archive).
+    pub name: str
+    /// `0` stored, `8` deflate, anything else is whatever the archive says.
+    pub method: u16
+    /// Compressed size in bytes, as recorded in the directory.
+    pub compressed_size: u64
+    /// Uncompressed size in bytes, as recorded in the directory.
+    pub uncompressed_size: u64
+    /// Whether the name ends with `/` (a directory entry).
+    pub is_directory: bool
+}
+
+/// The most entries Fast-rea will list from one archive.
+pub const MAX_ZIP_ENTRIES: u64 = 200_000
+
+/// The ZIP64 marker stored in a 32-bit size field when the real size lives in an extra field.
+pub const ZIP64_MARKER: u64 = 0xFFFF_FFFF
+
+priv const SIG_EOCD: u32 = 0x0605_4b50
+priv const SIG_CENTRAL: u32 = 0x0201_4b50
+priv const EOCD_MIN_LEN: u64 = 22
+priv const MAX_COMMENT: u64 = 65_535
+
+/// The offset of the end-of-central-directory record, or `None` when there is none.
+fn find_eocd(bytes: [u8]) -> Option<u64> {
+    if bytes.len < EOCD_MIN_LEN { return .None }
+    let window: u64 = std.num.min(bytes.len, EOCD_MIN_LEN + MAX_COMMENT)
+    let start: u64 = bytes.len - window
+    let sig: Vec<u8> = [0x50u8, 0x4bu8, 0x05u8, 0x06u8]
+    loop (i: u64 = 0u64) {
+        if i >= window { return .None }
+        let at: u64 = start + i
+        if at + 4u64 <= bytes.len && fastrea.core.matches_at(bytes, at, sig.view_of()) {
+            return .Some(at)
+        }
+        continue(i + 1u64)
+    }
+    .None
+}
+
+/// Whether an archive entry is a ZIP64 placeholder rather than a real size.
+pub fn is_zip64_entry(entry: ZipEntry) -> bool {
+    entry.compressed_size == ZIP64_MARKER || entry.uncompressed_size == ZIP64_MARKER
+}
+
+/// Reads the central directory of `bytes`, or `None` when the archive is truncated, is not a ZIP
+/// file, or claims more than [[MAX_ZIP_ENTRIES]] entries.
+pub fn entries(bytes: [u8]) -> Option<Vec<ZipEntry>> {
+    let eocd: Option<u64> = find_eocd(bytes)
+    let .Some(eocd_at) = eocd else { return .None }
+    let sig: Option<u32> = fastrea.core.u32_le(bytes, eocd_at)
+    let .Some(sig_at_eocd) = sig else { return .None }
+    if sig_at_eocd != SIG_EOCD { return .None }
+    let total: Option<u16> = fastrea.core.u16_le(bytes, eocd_at + 10u64)
+    let cd_size: Option<u32> = fastrea.core.u32_le(bytes, eocd_at + 12u64)
+    let cd_offset: Option<u32> = fastrea.core.u32_le(bytes, eocd_at + 16u64)
+    let (.Some(n), .Some(size), .Some(offset)) = (total, cd_size, cd_offset) else { return .None }
+    if n.to_u64() > MAX_ZIP_ENTRIES { return .None }
+    let cd_end: Option<u64> = fastrea.core.checked_add(offset.to_u64(), size.to_u64())
+    let .Some(end) = cd_end else { return .None }
+    if end > bytes.len { return .None }
+
+    let out: Vec<ZipEntry> = []
+    let pos: u64 = offset.to_u64()
+    loop (i: u64 = 0u64) {
+        if i >= n.to_u64() { return .Some(out) }
+        let entry_sig: Option<u32> = fastrea.core.u32_le(bytes, pos)
+        let .Some(entry_sig_value) = entry_sig else { return .None }
+        if entry_sig_value != SIG_CENTRAL { return .None }
+        let method: Option<u16> = fastrea.core.u16_le(bytes, pos + 10u64)
+        let comp: Option<u32> = fastrea.core.u32_le(bytes, pos + 20u64)
+        let uncomp: Option<u32> = fastrea.core.u32_le(bytes, pos + 24u64)
+        let name_len: Option<u16> = fastrea.core.u16_le(bytes, pos + 28u64)
+        let extra_len: Option<u16> = fastrea.core.u16_le(bytes, pos + 30u64)
+        let comment_len: Option<u16> = fastrea.core.u16_le(bytes, pos + 32u64)
+        let (.Some(m), .Some(c), .Some(u), .Some(nl), .Some(el), .Some(cl)) =
+            (method, comp, uncomp, name_len, extra_len, comment_len) else { return .None }
+        let name_at: Option<u64> = fastrea.core.checked_add(pos, 46u64)
+        let .Some(name_start) = name_at else { return .None }
+        let name_span: Option<[u8]> = fastrea.core.span(bytes, name_start, nl.to_u64())
+        let .Some(raw_name) = name_span else { return .None }
+        let name: str = std.text.from_utf8_lossy(raw_name)
+        let is_directory: bool = name.len() > 0u64 && name.byte(name.len() - 1u64) == 47u8
+        out.push(ZipEntry {
+            name: name.clone(),
+            method: m,
+            compressed_size: c.to_u64(),
+            uncompressed_size: u.to_u64(),
+            is_directory,
+        })
+        let step: u64 = 46u64 + nl.to_u64() + el.to_u64() + cl.to_u64()
+        let next: Option<u64> = fastrea.core.checked_add(pos, step)
+        let .Some(next_pos) = next else { return .None }
+        pos = next_pos
+        continue(i + 1u64)
+    }
+    .None
+}
+
+/// The first entry whose name equals `name`, if the archive lists one.
+pub fn find_entry(list: Vec<ZipEntry>, name: str) -> Option<ZipEntry> {
+    for e in list {
+        if e.name == name { return .Some(e.clone()) }
+    }
+    .None
+}
+
+/// A minimal stored (uncompressed) ZIP image with one file entry, for tests and fixtures.
+pub fn stored_zip_fixture(name: str, payload: str) -> Vec<u8> {
+    let body: Vec<u8> = std.bytes.of_str(payload)
+    let name_bytes: Vec<u8> = std.bytes.of_str(name)
+    let out: Vec<u8> = []
+    // local file header
+    out.push_u32_le(0x0403_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u16_le(name_bytes.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(name_bytes.view_of())
+    out.push_bytes(body.view_of())
+    // central directory
+    let cd_offset: u64 = out.len()
+    out.push_u32_le(0x0201_4b50u32)
+    out.push_u16_le(20u16)
+    out.push_u16_le(20u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(body.len().to_u32())
+    out.push_u16_le(name_bytes.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_bytes(name_bytes.view_of())
+    let cd_size: u64 = out.len() - cd_offset
+    // end of central directory
+    out.push_u32_le(0x0605_4b50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(1u16)
+    out.push_u16_le(1u16)
+    out.push_u32_le(cd_size.to_u32())
+    out.push_u32_le(cd_offset.to_u32())
+    out.push_u16_le(0u16)
+    out
+}
+
+test "reads one stored entry out of a minimal archive" {
+    let zip: Vec<u8> = stored_zip_fixture("classes.dex", "dex\n035\u{0}payload")
+    let list: Option<Vec<ZipEntry>> = entries(zip.view_of())
+    assert list is .Some(_)
+    let .Some(found) = list else { return }
+    assert found.len() == 1u64
+    assert found[0].name == "classes.dex"
+    assert found[0].method == 0u16
+    assert found[0].uncompressed_size == 15u64
+    assert !found[0].is_directory
+    assert find_entry(found, "classes.dex") is .Some(_)
+    assert find_entry(found, "missing.txt") is .None
+}
+
+test "refuses a truncated or non-ZIP image" {
+    let zip: Vec<u8> = stored_zip_fixture("a.txt", "abc")
+    let cut: u64 = zip.len() - 10u64
+    let short: Vec<u8> = zip.slice(0u64, cut)
+    assert entries(short.view_of()) is .None
+    let junk: Vec<u8> = std.bytes.of_str("this is not a zip file at all")
+    assert entries(junk.view_of()) is .None
+    let empty: [u8] = []
+    assert entries(empty) is .None
+}
+
+test "marks directory entries" {
+    let zip: Vec<u8> = stored_zip_fixture("assets/", "")
+    let .Some(found) = entries(zip.view_of()) else { assert false; return }
+    assert found[0].is_directory
+}

@@ -1,0 +1,76 @@
+name: ci
+
+on:
+  push:
+    branches: [fast-rea]
+  pull_request:
+    paths: ["**/*.blood", "package.blood", "package.lock", ".github/workflows/ci.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install the Blood 0.0.30 toolchain
+        run: |
+          set -eu
+          curl -fsSL -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+          curl -fsSL -o SHA256SUMS.txt \
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/SHA256SUMS.txt
+          grep 'blood-0.0.30-linux-x86_64.tar.gz' SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.30"
+          tar xzf blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.30"
+          ln -sf "$HOME/.blood/toolchains/v0.0.30/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Check the package (types and ownership)
+        run: blood check .
+
+      - name: Run the tests in the BIR VM engine
+        run: blood test --engine vm .
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    needs: check-and-test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and the Blood 0.0.30 toolchain
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld
+          curl -fsSL -o blood.tar.gz \
+            https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.30"
+          tar xzf blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.30"
+          ln -sf "$HOME/.blood/toolchains/v0.0.30/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build the fast-rea binary
+        run: blood build . -o fast-rea
+
+      - name: Smoke test the binary
+        run: |
+          set -eu
+          ./fast-rea --version
+          ./fast-rea --help
+          ./fast-rea providers
+          ./fast-rea doctor
+          # a 64-byte ELF header fixture: identify it
+          printf '\177ELF\002\001\001' > /tmp/elf.bin
+          head -c 57 /dev/zero >> /tmp/elf.bin
+          ./fast-rea inspect /tmp/elf.bin

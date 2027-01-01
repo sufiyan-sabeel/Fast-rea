@@ -1,0 +1,225 @@
+/// The Fast-rea analysis engine: one entry point that turns a tool name and an artifact into
+/// findings.
+///
+/// Every answer is a list of [[fastrea.evidence.Finding]]. A question this build cannot answer
+/// comes back as an `Unsupported` finding that names the reason; it is never dropped and never
+/// answered with a guess.
+namespace fastrea.analysis
+
+/// The analysis tools this build knows by name.
+pub fn tool_names() -> Vec<str> {
+    ["inspect_artifact", "analyze_source", "analyze_android", "generate_report",
+     "analyze_website", "inspect_database", "analyze_network_capture", "compare_runs",
+     "inspect_project"]
+}
+
+/// Whether `tool` is one of [[tool_names]].
+pub fn is_known_tool(tool: str) -> bool {
+    for name in tool_names() {
+        if name == tool { return true }
+    }
+    false
+}
+
+/// Native artifact analysis: format, architecture, entry point, sections and imports.
+pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
+    findings.push(fastrea.evidence.observed(
+        "format is ${id.format}",
+        "signature ${id.evidence} at offset 0 of $path (${bytes.len()} bytes)",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "kind is ${id.kind}: ${id.description}",
+        "decided by the leading bytes alone, not by the file name",
+    ))
+    let summary: Option<NativeSummary> = summarize(bytes)
+    if summary is .Some(s) {
+        findings.push(fastrea.evidence.observed(
+            "architecture is ${s.arch} (${s.bits}-bit)",
+            "machine field of the $s.format header",
+        ))
+        findings.push(fastrea.evidence.observed(
+            "entry point is 0x${fastrea.core.hex_u64(s.entry, 16u64)}",
+            "entry field of the $s.format header",
+        ))
+        findings.push(fastrea.evidence.observed(
+            "${s.sections.len()} sections listed",
+            "section table of the image",
+        ))
+        if s.interpreter != "-" {
+            findings.push(fastrea.evidence.observed(
+                "program interpreter is ${s.interpreter}",
+                "ELF PT_INTERP segment",
+            ))
+        }
+        if s.imports.len() > 0u64 {
+            findings.push(fastrea.evidence.observed(
+                "${s.imports.len()} shared objects are recorded as needed",
+                "ELF DT_NEEDED / Mach-O LC_LOAD_DYLIB entries",
+            ))
+        }
+        findings.push(fastrea.evidence.unsupported(
+            "call graph and function bodies",
+            "no disassembler provider is configured; this build reads headers and tables only",
+        ))
+    } else if id.format == "ZIP" {
+        let inventory: Option<ApkInventory> = apk_inventory(bytes)
+        if inventory is .Some(inv) {
+            findings.push(fastrea.evidence.observed(
+                "ZIP container with ${inv.entries} entries",
+                "central directory of $path",
+            ))
+            if looks_like_apk(inv) {
+                findings.push(fastrea.evidence.derived(
+                    "the archive is an Android package",
+                    "AndroidManifest.xml is present together with ${inv.dex_files.len()} DEX files",
+                ))
+            }
+        }
+    }
+    findings
+}
+
+/// Source analysis over the text of one file.
+pub fn analyze_source(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let summary: SourceSummary = summarize_source(path, text)
+    findings.push(fastrea.evidence.observed(
+        "language is ${summary.language}",
+        "extension of $path",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${summary.lines} non-empty lines",
+        "line scan of the file text",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${summary.imports.len()} import lines",
+        "lines starting with import, from, use or #include",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${summary.exports.len()} top-level declarations",
+        "lines starting with a declaration keyword",
+    ))
+    findings.push(fastrea.evidence.unsupported(
+        "call graph and resolved dependencies",
+        "the scan reads lines; resolving imports needs a parser for ${summary.language}",
+    ))
+    findings
+}
+
+/// Android package inventory: what the APK archive lists.
+pub fn analyze_android(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let inventory: Option<ApkInventory> = apk_inventory(bytes)
+    let .Some(inv) = inventory else {
+        findings.push(fastrea.evidence.unsupported(
+            "APK inventory",
+            "$path is not a readable ZIP archive, so no entry can be listed",
+        ))
+        return findings
+    }
+    findings.push(fastrea.evidence.observed(
+        "${inv.entries} archive entries",
+        "ZIP central directory of $path",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "manifest present: ${if inv.has_manifest { "yes" } else { "no" }}",
+        "AndroidManifest.xml entry in the archive",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "resource table present: ${if inv.has_resources { "yes" } else { "no" }}",
+        "resources.arsc entry in the archive",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${inv.dex_files.len()} DEX files and ${inv.native_libs.len()} native libraries",
+        "classes*.dex and lib/<abi>/*.so entries",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${inv.signature_files.len()} signature files",
+        "META-INF/*.RSA|DSA|EC|SF entries",
+    ))
+    findings.push(fastrea.evidence.unsupported(
+        "manifest contents, DEX code and signature verification",
+        "the binary manifest is not decoded and no signature verifier is built in",
+    ))
+    findings
+}
+
+/// A tool this build cannot answer, as one `Unsupported` finding that says why.
+pub fn unsupported_tool(tool: str, path: str) -> Vec<fastrea.evidence.Finding> {
+    let reason: str = if tool == "analyze_website" {
+        "fetching a site needs a network provider, which this build does not include"
+    } else if tool == "inspect_database" {
+        "the SQLite page reader is not implemented in this build"
+    } else if tool == "analyze_network_capture" {
+        "HAR parsing is not implemented in this build"
+    } else if tool == "compare_runs" {
+        "run comparison needs two recorded runs, which this build does not store yet"
+    } else if tool == "inspect_project" {
+        "project inventory needs a directory walk, which this build does not include"
+    } else {
+        "no provider is registered for this tool"
+    }
+    [fastrea.evidence.unsupported("$tool cannot run", "$reason (input: $path)")]
+}
+
+/// Runs the analysis named `tool` over one artifact and answers its findings.
+pub fn run(tool: str, path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    if tool == "inspect_artifact" { return inspect_artifact(path, bytes) }
+    if tool == "analyze_source" { return analyze_source(path, bytes) }
+    if tool == "analyze_android" { return analyze_android(path, bytes) }
+    if tool == "generate_report" {
+        let findings: Vec<fastrea.evidence.Finding> = inspect_artifact(path, bytes)
+        let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
+        if id.kind == "text" {
+            return analyze_source(path, bytes)
+        }
+        return findings
+    }
+    unsupported_tool(tool, path)
+}
+
+/// [[run]] as the JSON result object.
+pub fn run_json(tool: str, path: str, bytes: [u8]) -> str {
+    let findings: Vec<fastrea.evidence.Finding> = run(tool, path, bytes)
+    fastrea.reports.result_json(tool, path, findings)
+}
+
+test "inspect_artifact reports the format and the header fields of an ELF image" {
+    let bytes: Vec<u8> = elf64_header_fixture(62u16, 0x401000u64)
+    let findings: Vec<fastrea.evidence.Finding> = run("inspect_artifact", "bin/demo", bytes.view_of())
+    assert fastrea.evidence.count(findings, .Observed) >= 5u64
+    assert fastrea.evidence.count(findings, .Unsupported) == 1u64
+    let md: str = fastrea.reports.markdown("bin/demo", findings)
+    assert md.contains("format is ELF")
+    assert md.contains("architecture is x86-64 (64-bit)")
+    assert md.contains("entry point is 0x0000000000401000")
+}
+
+test "analyze_source reports the language and counts" {
+    let text: Vec<u8> = std.bytes.of_str("import os\n\ndef main():\n    return 0\n")
+    let findings: Vec<fastrea.evidence.Finding> = run("analyze_source", "app/main.py", text.view_of())
+    let md: str = fastrea.reports.markdown("app/main.py", findings)
+    assert md.contains("language is Python")
+    assert md.contains("1 import lines")
+    assert md.contains("1 top-level declarations")
+}
+
+test "a tool this build cannot answer says so instead of guessing" {
+    let empty: [u8] = []
+    let findings: Vec<fastrea.evidence.Finding> = run("analyze_website", "https://example.invalid", empty)
+    assert findings.len() == 1u64
+    assert findings[0].certainty == .Unsupported
+    assert findings[0].detail.contains("network provider")
+    assert is_known_tool("analyze_website")
+    assert !is_known_tool("teleport")
+}
+
+test "run_json is a JSON object with the tool name and findings" {
+    let bytes: Vec<u8> = elf64_header_fixture(183u16, 0u64)
+    let json: str = run_json("inspect_artifact", "bin/arm", bytes.view_of())
+    assert json.starts_with("{\"tool\":\"inspect_artifact\",\"path\":\"bin/arm\",\"ok\":true")
+    assert json.contains("architecture is arm64 (64-bit)")
+}

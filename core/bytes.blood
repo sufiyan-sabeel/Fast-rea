@@ -1,0 +1,196 @@
+/// Bounds-checked integer reads and small text helpers shared by every Fast-rea module.
+///
+/// Every read answers `Option`, so a truncated header is a value the caller decides on and never
+/// an out-of-bounds load or a trap. No function here touches the file system, the clock or the
+/// network: the module is pure.
+namespace fastrea.core
+
+/// The largest input Fast-rea reads into memory by default: 256 MiB.
+pub const MAX_INPUT_BYTES: u64 = 268_435_456
+
+/// The largest number of strings the extractor returns for one input.
+pub const MAX_STRINGS: u64 = 100_000
+
+/// Reads a little-endian `u16` at `at`, or `None` when fewer than two bytes remain.
+@inline
+pub fn u16_le(bytes: [u8], at: u64) -> Option<u16> {
+    if at > bytes.len || bytes.len - at < 2u64 { return .None }
+    .Some(std.bytes.load_u16_le(bytes, at))
+}
+
+/// Reads a big-endian `u16` at `at`, or `None` when fewer than two bytes remain.
+@inline
+pub fn u16_be(bytes: [u8], at: u64) -> Option<u16> {
+    if at > bytes.len || bytes.len - at < 2u64 { return .None }
+    .Some(std.bytes.load_u16_be(bytes, at))
+}
+
+/// Reads a little-endian `u32` at `at`, or `None` when fewer than four bytes remain.
+@inline
+pub fn u32_le(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len || bytes.len - at < 4u64 { return .None }
+    .Some(std.bytes.load_u32_le(bytes, at))
+}
+
+/// Reads a big-endian `u32` at `at`, or `None` when fewer than four bytes remain.
+@inline
+pub fn u32_be(bytes: [u8], at: u64) -> Option<u32> {
+    if at > bytes.len || bytes.len - at < 4u64 { return .None }
+    .Some(std.bytes.load_u32_be(bytes, at))
+}
+
+/// Reads a little-endian `u64` at `at`, or `None` when fewer than eight bytes remain.
+@inline
+pub fn u64_le(bytes: [u8], at: u64) -> Option<u64> {
+    if at > bytes.len || bytes.len - at < 8u64 { return .None }
+    .Some(std.bytes.load_u64_le(bytes, at))
+}
+
+/// Reads a big-endian `u64` at `at`, or `None` when fewer than eight bytes remain.
+@inline
+pub fn u64_be(bytes: [u8], at: u64) -> Option<u64> {
+    if at > bytes.len || bytes.len - at < 8u64 { return .None }
+    .Some(std.bytes.load_u64_be(bytes, at))
+}
+
+/// `a + b`, or `None` when the sum does not fit in 64 bits. Every file offset that comes out of a
+/// parsed header goes through this before it is used.
+@inline
+pub fn checked_add(a: u64, b: u64) -> Option<u64> {
+    if a > 0xFFFF_FFFF_FFFF_FFFFu64 - b { return .None }
+    .Some(a + b)
+}
+
+/// Answers `bytes[at .. at + len]`, or `None` when the half-open span leaves the buffer.
+@inline
+pub fn span(bytes: [u8], at: u64, len: u64) -> Option<[u8]> {
+    if at > bytes.len || len > bytes.len - at { return .None }
+    .Some(bytes[at..at + len])
+}
+
+/// Whether `bytes` starts with `prefix`.
+pub fn starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len < prefix.len { return false }
+    loop (i: u64 = 0u64) {
+        if i >= prefix.len { return true }
+        if bytes[i] != prefix[i] { return false }
+        continue(i + 1u64)
+    }
+    false
+}
+
+/// Whether `bytes[at .. at + needle.len]` equals `needle`.
+pub fn matches_at(bytes: [u8], at: u64, needle: [u8]) -> bool {
+    let window: Option<[u8]> = span(bytes, at, needle.len)
+    let .Some(w) = window else { return false }
+    starts_with(w, needle)
+}
+
+/// The lowercase hex text of `v`, eight digits wide.
+pub fn hex_u32(v: u32) -> str {
+    hex_u64(v.to_u64(), 8u64)
+}
+
+/// The lowercase hex text of `v`, sixteen digits wide.
+pub fn hex_u64(v: u64, digits: u64) -> str {
+    let alphabet: str = "0123456789abcdef"
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= digits { return out }
+        let shift: u64 = (digits - 1u64 - i) * 4u64
+        let nibble: u64 = (v >> shift) & 0xFu64
+        let at: u64 = nibble
+        out.push(alphabet[at..at + 1u64])
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// Whether `b` is printable ASCII, a tab, a newline or a carriage return.
+pub fn is_printable(b: u8) -> bool {
+    b >= 32u8 && b < 127u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+/// The printable prefix of `bytes`, stopping at the first byte that is not printable ASCII.
+/// Answers at most `cap` bytes and never traps.
+pub fn ascii_prefix(bytes: [u8], cap: u64) -> str {
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= bytes.len || i >= cap { return out }
+        let b: u8 = bytes[i]
+        if !is_printable(b) { return out }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// A NUL-terminated C string at `at`, at most `cap` bytes long, or `None` when `at` is outside
+/// the buffer or the first byte is NUL.
+pub fn cstr(bytes: [u8], at: u64, cap: u64) -> Option<str> {
+    if at >= bytes.len { return .None }
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= cap { return .Some(out) }
+        let pos: u64 = at + i
+        if pos >= bytes.len { return .Some(out) }
+        let b: u8 = bytes[pos]
+        if b == 0u8 { return .Some(out) }
+        if !is_printable(b) { return .Some(out) }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    .None
+}
+
+@overflow(wrap)
+/// A stable 64-bit FNV-1a hash of `bytes`, used to name an input in a report when no path is
+/// known. It is an identifier, not a security digest.
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    loop (i: u64 = 0u64) {
+        if i >= bytes.len { return h }
+        let b: u64 = bytes[i].to_u64()
+        h = h ^ b
+        h = h * 0x1000_0000_01b3u64
+        continue(i + 1u64)
+    }
+    h
+}
+
+test "reads are bounds checked" {
+    let bytes: Vec<u8> = [1u8, 2u8, 3u8]
+    assert u16_le(bytes.view_of(), 0u64) is .Some(0x0201u16)
+    assert u16_le(bytes.view_of(), 2u64) is .None
+    assert u32_le(bytes.view_of(), 0u64) is .None
+    assert u64_le(bytes.view_of(), 0u64) is .None
+    assert u32_be([0u8, 0u8, 0u8, 0u8, 0u8], 1u64) is .Some(0u32)
+}
+
+test "hex_u64 pads to the requested width" {
+    assert hex_u64(255u64, 4u64) == "00ff"
+    assert hex_u64(0x1234_5678_9abc_def0u64, 16u64) == "123456789abcdef0"
+    assert hex_u32(0xdead_beefu32) == "deadbeef"
+}
+
+test "starts_with and matches_at are bounds checked" {
+    let bytes: Vec<u8> = [0x7fu8, 0x45u8, 0x4cu8, 0x46u8]
+    assert starts_with(bytes.view_of(), [0x7fu8, 0x45u8])
+    assert !starts_with(bytes.view_of(), [0x7fu8, 0x45u8, 0x4cu8, 0x46u8, 1u8])
+    assert matches_at(bytes.view_of(), 1u64, [0x45u8, 0x4cu8])
+    assert !matches_at(bytes.view_of(), 3u64, [0x46u8, 0u8])
+}
+
+test "cstr stops at NUL, at unprintable bytes and at the end of the buffer" {
+    let bytes: Vec<u8> = [0x68u8, 0x69u8, 0u8, 0x78u8, 0x78u8]
+    assert cstr(bytes.view_of(), 0u64, 8u64) is .Some("hi")
+    assert cstr(bytes.view_of(), 1u64, 1u64) is .Some("i")
+    assert cstr(bytes.view_of(), 0u64, 0u64) is .Some("")
+    assert cstr(bytes.view_of(), 5u64, 8u64) is .None
+}
+
+test "fnv1a64 is stable and separates inputs" {
+    let empty: [u8] = []
+    assert fnv1a64(empty) == 0xcbf2_9ce4_8422_2325u64
+    assert fnv1a64([0x61u8]) != fnv1a64([0x62u8])
+}

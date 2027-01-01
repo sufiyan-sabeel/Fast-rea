@@ -1,0 +1,130 @@
+/// The provider registry.
+///
+/// A provider declares what it can read, on which platform, and whether it is available right
+/// now. Fast-rea's own analysis is a built-in provider; anything external would be registered
+/// here with `available: false` and a reason until it is installed. Nothing is mandatory: the
+/// built-in providers answer without any external tool.
+namespace fastrea.providers
+
+/// One analysis provider's declaration.
+@derive(Eq, Show)
+pub struct Provider {
+    /// Provider name.
+    pub name: str
+    /// Provider version.
+    pub version: str
+    /// Artifact kinds the provider reads (`executable`, `zip`, `text`, ...).
+    pub kinds: Vec<str>
+    /// Capabilities the provider implements.
+    pub capabilities: Vec<str>
+    /// Platform requirement, or `any`.
+    pub platform: str
+    /// Whether the provider can run in this build.
+    pub available: bool
+    /// Why the provider is available or not.
+    pub reason: str
+}
+
+/// Every provider this build knows about.
+pub fn builtin() -> Vec<Provider> {
+    [
+        Provider {
+            name: "fastrea.native".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["executable".clone()],
+            capabilities: ["identify".clone(), "headers".clone(), "sections".clone(), "imports".clone(), "entry-point".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: ELF64 and Mach-O 64 through binfmt, PE32/PE32+ header reader".clone(),
+        },
+        Provider {
+            name: "fastrea.source".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["text".clone()],
+            capabilities: ["language".clone(), "line-count".clone(), "imports".clone(), "declarations".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: line scanner, no parser".clone(),
+        },
+        Provider {
+            name: "fastrea.android".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["zip".clone()],
+            capabilities: ["apk-inventory".clone(), "dex-list".clone(), "native-libs".clone(), "signature-files".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: ZIP central-directory reader".clone(),
+        },
+        Provider {
+            name: "external.disassembler".clone(),
+            version: "0.0.0".clone(),
+            kinds: ["executable".clone()],
+            capabilities: ["disassembly".clone(), "call-graph".clone(), "functions".clone()],
+            platform: "any".clone(),
+            available: false,
+            reason: "no disassembler adapter is configured; set FAST_REA_DISASSEMBLER to enable one".clone(),
+        },
+    ]
+}
+
+/// The provider named `name`, if this build declares one.
+pub fn find(name: str) -> Option<Provider> {
+    for p in builtin() {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// The providers that can run now.
+pub fn available() -> Vec<Provider> {
+    let out: Vec<Provider> = []
+    for p in builtin() {
+        if p.available { out.push(p.clone()) }
+    }
+    out
+}
+
+/// One provider as a JSON object.
+pub fn provider_json(p: Provider) -> str {
+    let keys: Vec<str> = ["name".clone(), "version".clone(), "kinds".clone(), "capabilities".clone(),
+                          "platform".clone(), "available".clone(), "reason".clone()]
+    let values: Vec<str> = [
+        fastrea.core.quote(p.name),
+        fastrea.core.quote(p.version),
+        fastrea.core.string_array(p.kinds),
+        fastrea.core.string_array(p.capabilities),
+        fastrea.core.quote(p.platform),
+        if p.available { "true".clone() } else { "false".clone() },
+        fastrea.core.quote(p.reason),
+    ]
+    fastrea.core.object(keys, values)
+}
+
+/// The whole registry as a JSON object: `{"providers":[..]}`.
+pub fn registry_json() -> str {
+    let items: Vec<str> = []
+    for p in builtin() {
+        items.push(provider_json(p))
+    }
+    fastrea.core.object(["providers".clone()], [fastrea.core.array(items)])
+}
+
+test "the built-in providers are available and the external one says why not" {
+    let all: Vec<Provider> = builtin()
+    assert all.len() == 4u64
+    assert available().len() == 3u64
+    let disassembler: Option<Provider> = find("external.disassembler")
+    assert disassembler is .Some(_)
+    let .Some(d) = disassembler else { return }
+    assert !d.available
+    assert d.reason.contains("FAST_REA_DISASSEMBLER")
+    assert find("nope") is .None
+}
+
+test "the registry renders as JSON with the availability flag" {
+    let json: str = registry_json()
+    assert json.starts_with("{\"providers\":[")
+    assert json.contains("\"name\":\"fastrea.native\"")
+    assert json.contains("\"available\":true")
+    assert json.contains("\"available\":false")
+}

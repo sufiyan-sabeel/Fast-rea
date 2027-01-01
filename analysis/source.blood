@@ -1,0 +1,110 @@
+/// Source-code analysis: a file inventory from the text itself.
+///
+/// This is a line scanner, not a parser. It reports what the lines say: how many lines, which
+/// import statements appear and which top-level declarations appear. It never claims a call graph
+/// or a resolved dependency — those need a real parser for the language and are reported as
+/// unsupported by the analysis that calls this module.
+namespace fastrea.analysis
+
+/// What the line scan of one source file found.
+@derive(Eq, Show)
+pub struct SourceSummary {
+    /// Language guessed from the file extension, or `unknown`.
+    pub language: str
+    /// Number of lines (`\n`-separated; a trailing newline does not add a line).
+    pub lines: u64
+    /// The import/include lines, trimmed, in file order.
+    pub imports: Vec<str>
+    /// The top-level declaration lines, trimmed, in file order.
+    pub exports: Vec<str>
+}
+
+/// The language name for a file path, from its extension.
+pub fn language_for_path(path: str) -> str {
+    if path.ends_with(".blood") { return "Blood" }
+    if path.ends_with(".ts") || path.ends_with(".tsx") { return "TypeScript" }
+    if path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") { return "JavaScript" }
+    if path.ends_with(".py") { return "Python" }
+    if path.ends_with(".rs") { return "Rust" }
+    if path.ends_with(".go") { return "Go" }
+    if path.ends_with(".java") { return "Java" }
+    if path.ends_with(".kt") { return "Kotlin" }
+    if path.ends_with(".swift") { return "Swift" }
+    if path.ends_with(".c") || path.ends_with(".h") { return "C" }
+    if path.ends_with(".cpp") || path.ends_with(".cc") || path.ends_with(".hpp") { return "C++" }
+    if path.ends_with(".cs") { return "C#" }
+    if path.ends_with(".rb") { return "Ruby" }
+    if path.ends_with(".php") { return "PHP" }
+    if path.ends_with(".sh") { return "Shell" }
+    if path.ends_with(".json") { return "JSON" }
+    if path.ends_with(".md") { return "Markdown" }
+    "unknown"
+}
+
+/// Whether `line` is an import or include statement.
+fn is_import_line(line: str) -> bool {
+    line.starts_with("import ") || line.starts_with("from ") || line.starts_with("use ")
+        || line.starts_with("#include") || line.starts_with("using ") || line.starts_with("require(")
+}
+
+/// Whether `line` declares a top-level item in any of the languages this scan knows.
+fn is_declaration_line(line: str) -> bool {
+    line.starts_with("pub fn ") || line.starts_with("pub struct ") || line.starts_with("pub enum ")
+        || line.starts_with("pub const ") || line.starts_with("export ") || line.starts_with("def ")
+        || line.starts_with("class ") || line.starts_with("func ") || line.starts_with("fn ")
+        || line.starts_with("struct ") || line.starts_with("enum ") || line.starts_with("function ")
+        || line.starts_with("interface ") || line.starts_with("trait ")
+}
+
+/// The longest import or declaration line kept for one file.
+priv const MAX_LINE_CHARS: u64 = 200
+
+/// Scans the text of a source file. `path` is used only for the language guess.
+pub fn summarize_source(path: str, text: str) -> SourceSummary {
+    let lines_list: Vec<str> = text.lines()
+    let imports: Vec<str> = []
+    let exports: Vec<str> = []
+    let count: u64 = 0
+    for raw in lines_list {
+        let line: str = raw.trim()
+        if line.len() == 0u64 { continue }
+        count += 1u64
+        let clipped: str = if line.len() > MAX_LINE_CHARS { line[0u64..MAX_LINE_CHARS].clone() } else { line.clone() }
+        if is_import_line(line) { imports.push(clipped.clone()) }
+        if is_declaration_line(line) { exports.push(clipped.clone()) }
+    }
+    SourceSummary {
+        language: language_for_path(path).clone(),
+        lines: count,
+        imports: imports.clone(),
+        exports: exports.clone(),
+    }
+}
+
+test "scans imports and declarations of a small TypeScript file" {
+    let text: str = "import { readFile } from \"node:fs\"\n\nexport function load(path: string) {\n  return readFile(path)\n}\nexport const LIMIT = 10\n"
+    let s: SourceSummary = summarize_source("src/load.ts", text)
+    assert s.language == "TypeScript"
+    assert s.lines == 5u64
+    assert s.imports.len() == 1u64
+    assert s.imports[0].starts_with("import { readFile }")
+    assert s.exports.len() == 2u64
+    assert s.exports[0].starts_with("export function load")
+}
+
+test "scans a Blood file" {
+    let text: str = "namespace demo\n\npub fn main() {\n    1u64\n}\n"
+    let s: SourceSummary = summarize_source("demo/main.blood", text)
+    assert s.language == "Blood"
+    assert s.exports.len() == 1u64
+    assert s.exports[0] == "pub fn main() {"
+}
+
+test "unknown extensions and empty text are answered, not guessed" {
+    assert language_for_path("Makefile") == "unknown"
+    assert language_for_path("a/b/c.py") == "Python"
+    let empty: SourceSummary = summarize_source("x.unknown", "")
+    assert empty.lines == 0u64
+    assert empty.imports.len() == 0u64
+    assert empty.language == "unknown"
+}

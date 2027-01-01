@@ -1,0 +1,13 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "binfmt"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:945e27f4737bdc685d5630a39b65a2e5a201eaca230c48f8cef224ad19b60992"
+      path: "pkg/binfmt"
+    }
+  ]
+}

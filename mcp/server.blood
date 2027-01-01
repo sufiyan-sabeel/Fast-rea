@@ -1,0 +1,224 @@
+/// The Model Context Protocol server for Fast-rea.
+///
+/// The protocol layer is pure: `handle` takes one JSON-RPC message and answers one response, so
+/// the whole server is testable without a transport. The transport (stdio in
+/// `fastrea.cli.main`) only moves bytes in and out. Artifact bytes are supplied by the `load`
+/// callback, which keeps the analysis engine read-only and makes the file system the caller's
+/// decision.
+namespace fastrea.mcp
+
+/// The MCP revision this server speaks.
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+/// The name the server reports in `initialize`.
+pub const SERVER_NAME: str = "fast-rea"
+/// The server version reported in `initialize`.
+pub const SERVER_VERSION: str = "0.1.0"
+
+/// The JSON-RPC error code for a malformed request.
+pub const ERR_PARSE: i64 = -32700
+/// The JSON-RPC error code for an unknown method.
+pub const ERR_METHOD: i64 = -32601
+/// The JSON-RPC error code for bad parameters.
+pub const ERR_PARAMS: i64 = -32602
+
+/// One tool this server publishes.
+@derive(Eq, Show)
+pub struct Tool {
+    /// The tool name, as used by `tools/call`.
+    pub name: str
+    /// One line saying what the tool answers.
+    pub description: str
+    /// The one argument the tool takes: the path of the artifact to analyse.
+    pub takes_path: bool
+}
+
+/// Every tool the server publishes. Each one is dispatched by [[fastrea.analysis.run]], which
+/// answers a structured `Unsupported` finding for the ones this build cannot answer.
+pub fn tools() -> Vec<Tool> {
+    [
+        Tool { name: "inspect_project".clone(), description: "Inventory a project directory.".clone(), takes_path: true },
+        Tool { name: "analyze_source".clone(), description: "Scan one source file: language, lines, imports, declarations.".clone(), takes_path: true },
+        Tool { name: "inspect_artifact".clone(), description: "Identify one artifact and read its headers, sections and imports.".clone(), takes_path: true },
+        Tool { name: "analyze_android".clone(), description: "Inventory one Android package: entries, DEX files, native libraries, signatures.".clone(), takes_path: true },
+        Tool { name: "analyze_website".clone(), description: "Analyse a website's structure. Not available in this build.".clone(), takes_path: true },
+        Tool { name: "inspect_database".clone(), description: "Read a SQLite schema. Not available in this build.".clone(), takes_path: true },
+        Tool { name: "analyze_network_capture".clone(), description: "Summarise a HAR capture. Not available in this build.".clone(), takes_path: true },
+        Tool { name: "compare_runs".clone(), description: "Compare two recorded runs. Not available in this build.".clone(), takes_path: true },
+        Tool { name: "generate_report".clone(), description: "Analyse one artifact and render the findings as a report.".clone(), takes_path: true },
+    ]
+}
+
+/// The input schema every Fast-rea tool publishes.
+fn input_schema() -> str {
+    let props: Vec<str> = [
+        "{\"path\":{\"type\":\"string\",\"description\":\"Path of the artifact to analyse\"}}".clone(),
+    ]
+    let keys: Vec<str> = ["type", "properties", "required"]
+    let values: Vec<str> = [
+        "\"object\"".clone(),
+        fastrea.core.object(["path".clone()], props),
+        "[\"path\"]".clone(),
+    ]
+    fastrea.core.object(keys, values)
+}
+
+/// The `tools/list` result.
+pub fn tools_list_result() -> str {
+    let items: Vec<str> = []
+    for t in tools() {
+        let keys: Vec<str> = ["name", "description", "inputSchema"]
+        let values: Vec<str> = [
+            fastrea.core.quote(t.name),
+            fastrea.core.quote(t.description),
+            input_schema(),
+        ]
+        items.push(fastrea.core.object(keys, values))
+    }
+    fastrea.core.object(["tools".clone()], [fastrea.core.array(items)])
+}
+
+/// The `initialize` result.
+pub fn initialize_result() -> str {
+    let caps_keys: Vec<str> = ["tools".clone()]
+    let caps_values: Vec<str> = ["{}".clone()]
+    let info_keys: Vec<str> = ["name".clone(), "version".clone()]
+    let info_values: Vec<str> = [
+        fastrea.core.quote(SERVER_NAME),
+        fastrea.core.quote(SERVER_VERSION),
+    ]
+    let keys: Vec<str> = ["protocolVersion".clone(), "capabilities".clone(), "serverInfo".clone()]
+    let values: Vec<str> = [
+        fastrea.core.quote(PROTOCOL_VERSION),
+        fastrea.core.object(caps_keys, caps_values),
+        fastrea.core.object(info_keys, info_values),
+    ]
+    fastrea.core.object(keys, values)
+}
+
+/// A JSON-RPC success envelope.
+pub fn response(id_json: str, result_json: str) -> str {
+    let keys: Vec<str> = ["jsonrpc".clone(), "id".clone(), "result".clone()]
+    let values: Vec<str> = ["\"2.0\"".clone(), id_json.clone(), result_json.clone()]
+    fastrea.core.object(keys, values)
+}
+
+/// A JSON-RPC error envelope.
+pub fn error_response(id_json: str, code: i64, message: str) -> str {
+    let err_keys: Vec<str> = ["code".clone(), "message".clone()]
+    let err_values: Vec<str> = ["${code}", fastrea.core.quote(message)]
+    let keys: Vec<str> = ["jsonrpc".clone(), "id".clone(), "error".clone()]
+    let values: Vec<str> = ["\"2.0\"".clone(), id_json.clone(), fastrea.core.object(err_keys, err_values)]
+    fastrea.core.object(keys, values)
+}
+
+/// The `id` of a request as raw JSON, or `null` when it has none.
+fn id_json(c: std.json.Cursor) -> str {
+    let found: Option<std.json.Cursor> = try { c.get_field("id")? } catch { std.json.Bad { .. } => .None }
+    if found is .Some(field) {
+        let raw: Option<[u8]> = try { .Some(field.raw()?) } catch { std.json.Bad { .. } => .None }
+        if raw is .Some(bytes) {
+            return std.text.from_utf8_lossy(bytes)
+        }
+    }
+    "null".clone()
+}
+
+/// One MCP request in, one JSON-RPC response out (or `""` for a notification).
+///
+/// `load` reads the artifact named by a tool call; it answers `None` when the path cannot be
+/// read, which becomes a structured `Unsupported` finding rather than an error.
+pub fn handle(request: str, load: |str| -> Option<Vec<u8>>) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(request)
+    let c: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let method: Option<str> = try { c.opt_str("method")? } catch { std.json.Bad { .. } => .None }
+    let id: str = id_json(c)
+    let .Some(name) = method else {
+        return error_response("null".clone(), ERR_PARSE, "request has no method".clone())
+    }
+    if name == "initialize" { return response(id, initialize_result()) }
+    if name == "ping" { return response(id, "{}".clone()) }
+    if name == "tools/list" { return response(id, tools_list_result()) }
+    if name == "tools/call" { return call_tool(id, c, load) }
+    if name.starts_with("notifications/") { return "" }
+    error_response(id, ERR_METHOD, "unknown method: $name".clone())
+}
+
+/// `tools/call`: validate the tool name and the `path` argument, run the analysis, answer the
+/// MCP content envelope.
+fn call_tool(id: str, c: std.json.Cursor, load: |str| -> Option<Vec<u8>>) -> str {
+    let params: Option<std.json.Cursor> = try { c.get_field("params")? } catch { std.json.Bad { .. } => .None }
+    let .Some(p) = params else {
+        return error_response(id, ERR_PARAMS, "tools/call needs params".clone())
+    }
+    let tool: Option<str> = try { p.opt_str("name")? } catch { std.json.Bad { .. } => .None }
+    let .Some(tool_name) = tool else {
+        return error_response(id, ERR_PARAMS, "tools/call needs params.name".clone())
+    }
+    if !fastrea.analysis.is_known_tool(tool_name) {
+        return error_response(id, ERR_PARAMS, "unknown tool: $tool_name".clone())
+    }
+    let args: Option<std.json.Cursor> = try { p.get_field("arguments")? } catch { std.json.Bad { .. } => .None }
+    let path: Option<str> = if args is .Some(a) {
+        try { a.opt_str("path")? } catch { std.json.Bad { .. } => .None }
+    } else { .None }
+    let .Some(artifact_path) = path else {
+        return error_response(id, ERR_PARAMS, "tools/call needs arguments.path".clone())
+    }
+    let loaded: Option<Vec<u8>> = load(artifact_path)
+    let payload: str = if loaded is .Some(data) {
+        fastrea.analysis.run_json(tool_name, artifact_path, data.view_of())
+    } else {
+        fastrea.reports.result_json(tool_name, artifact_path,
+            [fastrea.evidence.unsupported("artifact not read", "the path could not be read: $artifact_path")])
+    }
+    let text_keys: Vec<str> = ["type".clone(), "text".clone()]
+    let text_values: Vec<str> = ["\"text\"".clone(), fastrea.core.quote(payload)]
+    let content_keys: Vec<str> = ["content".clone()]
+    let content_values: Vec<str> = [fastrea.core.array([fastrea.core.object(text_keys, text_values)])]
+    response(id, fastrea.core.object(content_keys, content_values))
+}
+
+test "initialize answers the protocol version and server name" {
+    let req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let out: str = handle(req, { path => .None })
+    assert out.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{")
+    assert out.contains("\"protocolVersion\":\"2025-06-18\"")
+    assert out.contains("\"name\":\"fast-rea\"")
+    assert out.contains("\"tools\":{}")
+}
+
+test "tools/list publishes every tool with its input schema" {
+    let req: str = "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/list\"}"
+    let out: str = handle(req, { path => .None })
+    assert out.contains("\"id\":\"a\"")
+    assert out.contains("\"name\":\"inspect_artifact\"")
+    assert out.contains("\"name\":\"analyze_android\"")
+    assert out.contains("\"required\":[\"path\"]")
+}
+
+test "tools/call runs the analysis over the loaded bytes" {
+    let req: str = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"analyze_source\",\"arguments\":{\"path\":\"a.py\"}}}"
+    let out: str = handle(req, { path => .Some(std.bytes.of_str("import os\n")) })
+    assert out.contains("\"id\":7")
+    assert out.contains("language is Python")
+    assert out.contains("\"type\":\"text\"")
+}
+
+test "tools/call answers an unreadable path and an unknown tool without crashing" {
+    let unreadable: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"inspect_artifact\",\"arguments\":{\"path\":\"missing.bin\"}}}"
+    let out: str = handle(unreadable, { path => .None })
+    assert out.contains("artifact not read")
+    let unknown: str = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"teleport\",\"arguments\":{\"path\":\"x\"}}}"
+    let bad: str = handle(unknown, { path => .None })
+    assert bad.contains("\"code\":-32602")
+    assert bad.contains("unknown tool: teleport")
+}
+
+test "unknown methods and malformed requests get JSON-RPC errors" {
+    let unknown: str = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nope\"}"
+    assert handle(unknown, { path => .None }).contains("\"code\":-32601")
+    let broken: str = "not json"
+    assert handle(broken, { path => .None }).contains("\"code\":-32700")
+    let notification: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    assert handle(notification, { path => .None }) == ""
+}

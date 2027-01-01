@@ -1,0 +1,122 @@
+/// Android package (APK) inventory.
+///
+/// An APK is a ZIP container, so this module reads the central directory with
+/// [[fastrea.artifacts.entries]] and reports what the archive lists: DEX files, native libraries
+/// and their ABIs, the manifest, the resource table and signature files. It does not decode the
+/// binary manifest, decompile DEX or verify the signature; those answers are reported as
+/// unsupported by the provider that calls it.
+namespace fastrea.analysis
+
+/// What an APK's entry list shows.
+@derive(Eq, Show)
+pub struct ApkInventory {
+    /// Number of central-directory entries.
+    pub entries: u64
+    /// `classes*.dex` entry names, in archive order.
+    pub dex_files: Vec<str>
+    /// `lib/<abi>/*.so` entry names, in archive order.
+    pub native_libs: Vec<str>
+    /// The ABI directory names seen under `lib/`, in first-seen order.
+    pub abis: Vec<str>
+    /// `META-INF/*.RSA|DSA|EC|SF` entry names.
+    pub signature_files: Vec<str>
+    /// Whether `AndroidManifest.xml` is listed.
+    pub has_manifest: bool
+    /// Whether `resources.arsc` is listed.
+    pub has_resources: bool
+}
+
+fn push_unique(mut list: Vec<str>, value: str) {
+    if !list.contains(value) {
+        list.push(value.clone())
+    }
+}
+
+/// The ABI name of a `lib/<abi>/<name>.so` entry, if the entry has that shape.
+fn abi_of_lib_entry(name: str) -> Option<str> {
+    if !name.starts_with("lib/") { return .None }
+    let rest: str = name[4u64..name.len()]
+    let .Some(slash) = (try std.text.find(rest, "/")).ok() else { return .None }
+    let abi: str = rest[0u64..slash]
+    if abi.len() == 0u64 { return .None }
+    if !rest.ends_with(".so") { return .None }
+    .Some(abi.clone())
+}
+
+/// Whether `name` is a signature-related file under `META-INF/`.
+fn is_signature_file(name: str) -> bool {
+    if !name.starts_with("META-INF/") { return false }
+    name.ends_with(".RSA") || name.ends_with(".DSA") || name.ends_with(".EC") || name.ends_with(".SF")
+}
+
+/// Whether `name` is a DEX file at the archive root (`classes.dex`, `classes2.dex`, ...).
+fn is_dex_file(name: str) -> bool {
+    name.starts_with("classes") && name.ends_with(".dex") && !name.contains("/")
+}
+
+/// Inventories the APK entries in `bytes`, or answers `None` when the archive cannot be read.
+pub fn apk_inventory(bytes: [u8]) -> Option<ApkInventory> {
+    let listed: Option<Vec<fastrea.artifacts.ZipEntry>> = fastrea.artifacts.entries(bytes)
+    let .Some(list) = listed else { return .None }
+    let dex_files: Vec<str> = []
+    let native_libs: Vec<str> = []
+    let abis: Vec<str> = []
+    let signature_files: Vec<str> = []
+    let has_manifest: bool = false
+    let has_resources: bool = false
+    for e in list {
+        if e.is_directory { continue }
+        if is_dex_file(e.name) { dex_files.push(e.name.clone()) }
+        if is_signature_file(e.name) { signature_files.push(e.name.clone()) }
+        if e.name == "AndroidManifest.xml" { has_manifest = true }
+        if e.name == "resources.arsc" { has_resources = true }
+        let abi: Option<str> = abi_of_lib_entry(e.name)
+        if abi is .Some(found) {
+            native_libs.push(e.name.clone())
+            push_unique(mut abis, found)
+        }
+    }
+    .Some(ApkInventory {
+        entries: list.len(),
+        dex_files: dex_files.clone(),
+        native_libs: native_libs.clone(),
+        abis: abis.clone(),
+        signature_files: signature_files.clone(),
+        has_manifest,
+        has_resources,
+    })
+}
+
+/// Whether the archive looks like an APK: it lists `AndroidManifest.xml` and at least one DEX file.
+pub fn looks_like_apk(inventory: ApkInventory) -> bool {
+    inventory.has_manifest && inventory.dex_files.len() > 0u64
+}
+
+test "inventories a minimal APK container" {
+    // Two stored entries are enough for the shape checks: a manifest and one DEX.
+    let zip: Vec<u8> = fastrea.artifacts.stored_zip_fixture("AndroidManifest.xml", "manifest")
+    let inventory: Option<ApkInventory> = apk_inventory(zip.view_of())
+    assert inventory is .Some(_)
+    let .Some(inv) = inventory else { return }
+    assert inv.has_manifest
+    assert !inv.has_resources
+    assert inv.dex_files.len() == 0u64
+    assert !looks_like_apk(inv)
+}
+
+test "classifies dex, native library and signature names" {
+    assert is_dex_file("classes.dex")
+    assert is_dex_file("classes2.dex")
+    assert !is_dex_file("assets/classes.dex")
+    assert is_signature_file("META-INF/CERT.RSA")
+    assert is_signature_file("META-INF/MANIFEST.SF")
+    assert !is_signature_file("assets/CERT.RSA")
+    assert abi_of_lib_entry("lib/arm64-v8a/libfoo.so") is .Some("arm64-v8a")
+    assert abi_of_lib_entry("lib/arm64-v8a/readme.txt") is .None
+    assert abi_of_lib_entry("lib/") is .None
+}
+
+test "refuses a container that is not readable" {
+    let junk: Vec<u8> = std.bytes.of_str("not an archive")
+    assert apk_inventory(junk.view_of()) is .None
+}

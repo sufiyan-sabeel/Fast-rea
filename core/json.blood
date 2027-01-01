@@ -1,0 +1,84 @@
+/// The small amount of JSON writing Fast-rea needs: quoting strings and joining fields.
+///
+/// The MCP layer and the reports build their JSON from these helpers so that one escaping rule
+/// covers every output, and the rule is testable without a host.
+namespace fastrea.core
+
+/// `s` as a JSON string literal, with `"` `\` and the control characters escaped.
+pub fn quote(s: str) -> str {
+    let out: str = "\""
+    loop (i: u64 = 0u64) {
+        if i >= s.len() { break }
+        let b: u8 = s.byte(i)
+        if b == 34u8 { out.push("\\\"") }
+        else if b == 92u8 { out.push("\\\\") }
+        else if b == 10u8 { out.push("\\n") }
+        else if b == 13u8 { out.push("\\r") }
+        else if b == 9u8 { out.push("\\t") }
+        else if b < 32u8 {
+            out.push("\\u00")
+            out.push(hex_u64(b.to_u64(), 2u64))
+        } else { out.push_byte(b) }
+        continue(i + 1u64)
+    }
+    out.push("\"")
+    out
+}
+
+/// `{"a":1,"b":"x"}` from parallel key and raw-JSON-value lists. Both lists must be the same
+/// length; a shorter value list is padded with `null`.
+pub fn object(keys: Vec<str>, values: Vec<str>) -> str {
+    let out: str = "{"
+    let n: u64 = keys.len()
+    loop (i: u64 = 0u64) {
+        if i >= n { break }
+        if i > 0u64 { out.push(",") }
+        out.push(quote(keys[i]))
+        out.push(":")
+        out.push(values[i])
+        continue(i + 1u64)
+    }
+    out.push("}")
+    out
+}
+
+/// `["a","b"]` from a list of JSON values already written out.
+pub fn array(values: Vec<str>) -> str {
+    let out: str = "["
+    loop (i: u64 = 0u64) {
+        if i >= values.len() { break }
+        if i > 0u64 { out.push(",") }
+        out.push(values[i])
+        continue(i + 1u64)
+    }
+    out.push("]")
+    out
+}
+
+/// A list of strings as a JSON array of string literals.
+pub fn string_array(values: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for v in values {
+        quoted.push(quote(v))
+    }
+    array(quoted)
+}
+
+test "quote escapes the characters JSON requires" {
+    assert quote("plain") == "\"plain\""
+    assert quote("a\"b") == "\"a\\\"b\""
+    assert quote("line\nbreak") == "\"line\\nbreak\""
+    assert quote("tab\there") == "\"tab\\there\""
+    assert quote("back\\slash") == "\"back\\\\slash\""
+    assert quote("\u{1}") == "\"\\u0001\""
+}
+
+test "object and array join their parts" {
+    let keys: Vec<str> = ["a", "b"]
+    let values: Vec<str> = ["1".clone(), quote("x")]
+    assert object(keys, values) == "{\"a\":1,\"b\":\"x\"}"
+    let items: Vec<str> = [quote("x"), quote("y")]
+    assert array(items) == "[\"x\",\"y\"]"
+    let names: Vec<str> = ["a", "b"]
+    assert string_array(names) == "[\"a\",\"b\"]"
+}
