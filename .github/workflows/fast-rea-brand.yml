@@ -1,0 +1,64 @@
+name: Fast-rea brand
+
+# Tests the fast-rea command line (tools/fast-rea/fast-rea) and the Fast-rea docs.
+# Runs the shim tests against a stub compiler, so it needs no Blood toolchain and
+# finishes in seconds. The same script runs against a real compiler when one is
+# installed ($FAST_REA_BLOOD or `blood` on PATH).
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - "tools/fast-rea/**"
+      - "docs/fast-rea/**"
+      - "README.md"
+      - "NOTICE.md"
+      - ".github/workflows/fast-rea-brand.yml"
+  pull_request:
+    paths:
+      - "tools/fast-rea/**"
+      - "docs/fast-rea/**"
+      - "README.md"
+      - "NOTICE.md"
+      - ".github/workflows/fast-rea-brand.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fast-rea-brand-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  brand:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test the fast-rea command line
+        run: sh tools/fast-rea/test_fast_rea.sh
+
+      - name: Check the Fast-rea docs and notice
+        run: |
+          set -eu
+          test -f NOTICE.md
+          test -f docs/fast-rea/README.md
+          test -f docs/fast-rea/brand.md
+          test -f tools/fast-rea/README.md
+          grep -q "anomalyco/blood" NOTICE.md
+          grep -q "MIT" NOTICE.md
+          # The upstream MIT license text stays in place.
+          head -n 1 LICENSE | grep -q "MIT License"
+          grep -q "Copyright (c) 2026 Anomaly" LICENSE
+
+      - name: Check that every path the Fast-rea README links to exists
+        run: |
+          set -eu
+          for path in NOTICE.md docs/fast-rea/README.md tools/fast-rea/README.md \
+                      docs/fast-rea/brand.md .github/workflows/fast-rea-brand.yml \
+                      LICENSE THIRD-PARTY-NOTICES.md; do
+            test -e "$path" || { echo "missing: $path"; exit 1; }
+          done

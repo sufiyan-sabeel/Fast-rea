@@ -1,3 +1,5 @@
+> **Fast-rea fork.** This repository is the Fast-rea fork of Blood. The project README is [README.md](README.md); this translation describes the upstream Blood project and its language, which keeps the Blood name.
+
 <div align="center">
 
 <img src="docs/assets/blood.svg" alt="Blood" width="320">

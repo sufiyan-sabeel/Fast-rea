@@ -1,0 +1,61 @@
+#!/bin/sh
+# fast-rea — the Fast-rea command line.
+#
+# Fast-rea is the project and command name; the language it compiles is Blood
+# (`.blood` sources, `blood` toolchain binary, `BLOOD_*` environment variables).
+# This script is the `fast-rea` entry point: it brands the version and usage
+# lines and hands every other verb to the real `blood` compiler unchanged.
+#
+# Compiler lookup order: $FAST_REA_BLOOD, then `blood` on PATH.
+# Exit status is the compiler's own exit status.
+
+set -u
+
+find_compiler() {
+    if [ -n "${FAST_REA_BLOOD:-}" ]; then
+        if [ -x "$FAST_REA_BLOOD" ]; then
+            printf '%s\n' "$FAST_REA_BLOOD"
+            return 0
+        fi
+        printf 'fast-rea: FAST_REA_BLOOD is not an executable file: %s\n' "$FAST_REA_BLOOD" >&2
+        return 2
+    fi
+    if command -v blood >/dev/null 2>&1; then
+        command -v blood
+        return 0
+    fi
+    printf 'fast-rea: cannot find the blood compiler (install it, or set FAST_REA_BLOOD)\n' >&2
+    return 2
+}
+
+compiler=$(find_compiler) || exit $?
+
+case "${1:-}" in
+--version | -V)
+    line=$("$compiler" --version 2>/dev/null | head -n 1)
+    if [ -z "$line" ]; then
+        exec "$compiler" --version
+    fi
+    # "blood 0.0.30 (#b47e811c, store vintage #0a10e4f8)" -> version + detail
+    version=$(printf '%s\n' "$line" | awk '{print $2}')
+    detail=$(printf '%s\n' "$line" | sed -n 's/^[^(]*(\(.*\))$/\1/p')
+    if [ -n "$detail" ]; then
+        printf 'Fast-rea %s (Blood compiler %s; %s)\n' "$version" "$version" "$detail"
+    else
+        printf 'Fast-rea %s (Blood compiler %s)\n' "$version" "$version"
+    fi
+    exit 0
+    ;;
+--help | -h)
+    printf 'Fast-rea: the Fast-rea compiler driver, built on the Blood language toolchain.\n\n'
+    "$compiler" --help 2>&1 | sed 's/^usage: blood/usage: fast-rea/'
+    exit 0
+    ;;
+"")
+    printf 'Fast-rea: the Fast-rea compiler driver, built on the Blood language toolchain.\n\n'
+    "$compiler" --help 2>&1 | sed 's/^usage: blood/usage: fast-rea/'
+    exit 0
+    ;;
+esac
+
+exec "$compiler" "$@"

@@ -1,5 +1,7 @@
 # Blood docs
 
+> This repository is the **Fast-rea** fork of Blood. The language, its `.blood` sources and the `blood` toolchain keep their Blood names; the project, repository and `fast-rea` command are Fast-rea. See [`docs/fast-rea/`](fast-rea/README.md) for the project docs, the brand rules and the engineering report.
+
 For people working on Blood itself. To learn or use the language, start with [`blood guide`](guide/README.md) or the [Blood skill](../skills/blood/SKILL.md). To set up your editor, see [`editors/`](../editors/README.md).
 
 | Page | Covers |
