@@ -3,7 +3,9 @@
 Date: 2027-01-01
 Upstream: https://github.com/anomalyco/blood at tag `v0.0.30` (commit `c28f09053cb2fdabfd3bd6ee6aa8222ad3614309`)
 Destination: https://github.com/sufiyan-sabeel/Fast-rea
-Transformation commit: `af3db3064658d93b7a643e8882cc7459f80982ac` — "feat: transform Blood into Fast-rea"
+Transformation commit: `af3db3064658d93b7a643e8882cc7459f80982ac` — "feat: transform Blood into Fast-rea".
+Follow-up commits on `main`: `51bfe58` (this report) and `3589d07` (executable bits on
+`tools/fast-rea/fast-rea` and its test).
 
 ## 1. Changes implemented
 
