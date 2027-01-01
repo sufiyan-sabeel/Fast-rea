@@ -323,7 +323,7 @@ pub fn inspect_database(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding>
         }
         findings.push(fastrea.evidence.observed(
             "${tables} tables, ${indexes} indexes, ${views} views, ${triggers} triggers",
-            "sqlite_master b-tree walk starting at page 1",
+            "sqlite_master b-tree walk starting at page 1, overflow chains followed",
         ))
         for o in list {
             if o.kind == "table" && o.sql != "-" {
@@ -338,7 +338,7 @@ pub fn inspect_database(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding>
     } else {
         findings.push(fastrea.evidence.unsupported(
             "schema rows",
-            "the sqlite_master b-tree could not be walked (overflow page, damaged page or unsupported layout)",
+            "the sqlite_master b-tree could not be walked: a damaged page, a broken overflow chain, or a payload over the 1 MiB limit",
         ))
     }
     findings

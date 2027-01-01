@@ -21,6 +21,8 @@ pub struct SqliteHeader {
     pub user_version: u64
     /// `application_id` value.
     pub application_id: u64
+    /// Reserved bytes at the end of every page (header offset 20).
+    pub reserved: u64
     /// Library version number that last changed the file.
     pub sqlite_version: u64
 }
@@ -45,6 +47,51 @@ pub const MAX_SQLITE_OBJECTS: u64 = 4096
 
 /// The depth limit of the `sqlite_master` page walk.
 priv const MAX_PAGE_DEPTH: u64 = 16
+
+/// The most overflow pages one payload may follow.
+pub const MAX_OVERFLOW_PAGES: u64 = 4096
+
+/// The largest record payload one walk assembles (local bytes plus overflow pages).
+pub const MAX_PAYLOAD_BYTES: u64 = 1_048_576
+
+/// The local payload size of a table b-tree leaf cell whose payload is `payload_size` bytes, per
+/// the SQLite overflow rules: all of it when it fits, otherwise the formula
+/// `M = ((U - 12) * 32 / 255) - 23`, `K = M + ((P - M) % (U - 4))`, and `K` when it still fits in
+/// `U - 35` bytes else `M`.
+pub fn local_payload_size(payload_size: u64, usable: u64) -> u64 {
+    if usable <= 35u64 { return 0u64 }
+    let max_local: u64 = usable - 35u64
+    if payload_size <= max_local { return payload_size }
+    let min_local: u64 = ((usable - 12u64) * 32u64) / 255u64 - 23u64
+    let surplus: u64 = (payload_size - min_local) % (usable - 4u64)
+    let k: u64 = min_local + surplus
+    if k <= max_local { k } else { min_local }
+}
+
+/// Appends the `remaining` payload bytes that follow the local part, reading the overflow page
+/// chain that starts at `first_page`. Each overflow page holds a 4-byte big-endian next-page
+/// number and then `usable - 4` bytes of payload. Answers `false` on a cycle, a bad page number,
+/// a page past the end of the buffer, or a chain longer than [[MAX_OVERFLOW_PAGES]].
+fn read_overflow(bytes: [u8], first_page: u64, page_size: u64, usable: u64, remaining: u64, mut out: Vec<u8>) -> bool {
+    let page: u64 = first_page
+    let left: u64 = remaining
+    loop (i: u64 = 0u64) {
+        if left == 0u64 { return true }
+        if i >= MAX_OVERFLOW_PAGES { return false }
+        if page == 0u64 { return false }
+        let base: u64 = (page - 1u64) * page_size
+        if base > bytes.len || page_size > bytes.len - base { return false }
+        let next: u64 = (fastrea.core.u32_be(bytes, base) ?? 0u32).to_u64()
+        let chunk: u64 = std.num.min(left, usable - 4u64)
+        let start: u64 = base + 4u64
+        if start + chunk > bytes.len { return false }
+        out.push_bytes(bytes[start..start + chunk])
+        left = left - chunk
+        page = next
+        continue(i + 1u64)
+    }
+    false
+}
 
 /// Whether `bytes` starts with the SQLite 3 file magic.
 pub fn has_sqlite_magic(bytes: [u8]) -> bool {
@@ -75,6 +122,7 @@ pub fn sqlite_header(bytes: [u8]) -> Option<SqliteHeader> {
         schema_format: (fastrea.core.u32_be(bytes, 44u64) ?? 0u32).to_u64(),
         user_version: (fastrea.core.u32_be(bytes, 60u64) ?? 0u32).to_u64(),
         application_id: (fastrea.core.u32_be(bytes, 68u64) ?? 0u32).to_u64(),
+        reserved: (fastrea.core.span(bytes, 20u64, 1u64).map { move b => b[0u64] } ?? 0u8).to_u64(),
         sqlite_version: (fastrea.core.u32_be(bytes, 96u64) ?? 0u32).to_u64(),
     })
 }
@@ -182,7 +230,7 @@ fn object_from_record(payload: [u8]) -> Option<SqliteObject> {
 }
 
 /// Walks one b-tree page of `sqlite_master`, collecting its rows.
-fn walk_schema_page(bytes: [u8], page_no: u64, page_size: u64, mut out: Vec<SqliteObject>, depth: u64) -> bool {
+fn walk_schema_page(bytes: [u8], page_no: u64, page_size: u64, usable: u64, mut out: Vec<SqliteObject>, depth: u64) -> bool {
     if depth > MAX_PAGE_DEPTH { return false }
     if out.len() > MAX_SQLITE_OBJECTS { return false }
     if page_no == 0u64 { return false }
@@ -205,12 +253,18 @@ fn walk_schema_page(bytes: [u8], page_no: u64, page_size: u64, mut out: Vec<Sqli
             let .Some((payload_size, after_size)) = size_field else { return false }
             let rowid_field: Option<(u64, u64)> = sqlite_varint(page, after_size)
             let .Some((_, payload_at)) = rowid_field else { return false }
-            // A payload that spills onto an overflow page is refused, not half-read.
-            let usable: u64 = page_size - 35u64
-            if payload_size > usable { return false }
-            if payload_at + payload_size > page.len { return false }
-            let payload: [u8] = page[payload_at..payload_at + payload_size]
-            let parsed: Option<SqliteObject> = object_from_record(payload)
+            // A payload larger than the page's free space continues on overflow pages.
+            if payload_size > MAX_PAYLOAD_BYTES { return false }
+            let local: u64 = local_payload_size(payload_size, usable)
+            if payload_at + local > page.len { return false }
+            let payload: Vec<u8> = page[payload_at..payload_at + local].to_vec()
+            if local < payload_size {
+                let pointer_at: u64 = payload_at + local
+                if pointer_at + 4u64 > page.len { return false }
+                let first_page: u64 = (fastrea.core.u32_be(page, pointer_at) ?? 0u32).to_u64()
+                if !read_overflow(bytes, first_page, page_size, usable, payload_size - local, mut payload) { return false }
+            }
+            let parsed: Option<SqliteObject> = object_from_record(payload.view_of())
             let .Some(obj) = parsed else { return false }
             out.push(obj.clone())
             continue(i + 1u64)
@@ -226,12 +280,12 @@ fn walk_schema_page(bytes: [u8], page_no: u64, page_size: u64, mut out: Vec<Sqli
             let cell_off: u64 = (fastrea.core.u16_be(page, at) ?? 0u16).to_u64()
             if cell_off + 4u64 > page.len { return false }
             let child: u64 = (fastrea.core.u32_be(page, cell_off) ?? 0u32).to_u64()
-            if !walk_schema_page(bytes, child, page_size, mut out, depth + 1u64) { return false }
+            if !walk_schema_page(bytes, child, page_size, usable, mut out, depth + 1u64) { return false }
             continue(i + 1u64)
         }
         let right_at: u64 = header_at + 8u64
         let rightmost: u64 = (fastrea.core.u32_be(page, right_at) ?? 0u32).to_u64()
-        return walk_schema_page(bytes, rightmost, page_size, mut out, depth + 1u64)
+        return walk_schema_page(bytes, rightmost, page_size, usable, mut out, depth + 1u64)
     }
     false
 }
@@ -241,7 +295,8 @@ pub fn sqlite_objects(bytes: [u8]) -> Option<Vec<SqliteObject>> {
     let header: Option<SqliteHeader> = sqlite_header(bytes)
     let .Some(info) = header else { return .None }
     let out: Vec<SqliteObject> = []
-    if !walk_schema_page(bytes, 1u64, info.page_size, mut out, 0u64) { return .None }
+    let usable: u64 = info.page_size - info.reserved
+    if !walk_schema_page(bytes, 1u64, info.page_size, usable, mut out, 0u64) { return .None }
     .Some(out)
 }
 
@@ -385,4 +440,84 @@ test "the varint reader follows the SQLite encoding" {
     assert sqlite_varint([0x01u8], 0u64) is .Some((1u64, 1u64))
     assert sqlite_varint([0x81u8, 0x00u8], 0u64) is .Some((128u64, 2u64))
     assert sqlite_varint([0x81u8], 0u64) is .None
+}
+
+/// A SQLite fixture whose `sqlite_master` row for `wide` (a 100-column table, 1717-byte
+/// `CREATE TABLE` text) spills onto overflow pages: page size 512, two tables.
+pub fn sqlite_overflow_fixture() -> Vec<u8> {
+    let b64: str = "U1FMaXRlIGZvcm1hdCAzAAIAAQEAQCAgAAAAAgAAAAYAAAAAAAAAAAAAAAIAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAC5jAQ0AAAACAOYAASMA5gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA7AgYXFxcBV3RhYmxlc21hbGxzbWFsbAZDUkVBVEUgVEFCTEUgc21hbGwoYSBJTlRFR0VSLCBiIFRFWFQpjUoBBxcVFQGad3RhYmxld2lkZXdpZGUCQ1JFQVRFIFRBQkxFIHdpZGUoY29sdW1uXzAwMSBURVhULCBjb2x1bW5fMDAyIFRFWFQsIGNvbHVtbl8wMDMgVEVYVCwgY29sdW1uXzAwNCBURVhULCBjb2x1bW5fMDA1IFRFWFQsIGNvbHVtbl8wMDYgVEVYVCwgY29sdW1uXzAwNyBURVhULCBjb2x1bW5fMDA4IFRFWFQsIGNvbHVtbl8wMDkgVEVYVCwgY29sdW1uXzAxMCBURVhULCBjb2x1bQAAAAMNAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAARuXzAxMSBURVhULCBjb2x1bW5fMDEyIFRFWFQsIGNvbHVtbl8wMTMgVEVYVCwgY29sdW1uXzAxNCBURVhULCBjb2x1bW5fMDE1IFRFWFQsIGNvbHVtbl8wMTYgVEVYVCwgY29sdW1uXzAxNyBURVhULCBjb2x1bW5fMDE4IFRFWFQsIGNvbHVtbl8wMTkgVEVYVCwgY29sdW1uXzAyMCBURVhULCBjb2x1bW5fMDIxIFRFWFQsIGNvbHVtbl8wMjIgVEVYVCwgY29sdW1uXzAyMyBURVhULCBjb2x1bW5fMDI0IFRFWFQsIGNvbHVtbl8wMjUgVEVYVCwgY29sdW1uXzAyNiBURVhULCBjb2x1bW5fMDI3IFRFWFQsIGNvbHVtbl8wMjggVEVYVCwgY29sdW1uXzAyOSBURVhULCBjb2x1bW5fMDMwIFRFWFQsIGNvbHVtbl8wMzEgVEVYVCwgY29sdW1uXzAzMiBURVhULCBjb2x1bW5fMDMzIFRFWFQsIGNvbHVtbl8wMzQgVEVYVCwgY29sdW1uXzAzNSBURVhULCBjb2x1bW5fMDM2IFRFWFQsIGNvbHVtbl8wMzcgVEVYVCwgY29sdW1uXzAzOCBURVhULCBjb2x1bW5fMDM5IFRFWFQsIGNvbHVtbl8wNDAgVEVYVCwgY29sAAAABXVtbl8wNDEgVEVYVCwgY29sdW1uXzA0MiBURVhULCBjb2x1bW5fMDQzIFRFWFQsIGNvbHVtbl8wNDQgVEVYVCwgY29sdW1uXzA0NSBURVhULCBjb2x1bW5fMDQ2IFRFWFQsIGNvbHVtbl8wNDcgVEVYVCwgY29sdW1uXzA0OCBURVhULCBjb2x1bW5fMDQ5IFRFWFQsIGNvbHVtbl8wNTAgVEVYVCwgY29sdW1uXzA1MSBURVhULCBjb2x1bW5fMDUyIFRFWFQsIGNvbHVtbl8wNTMgVEVYVCwgY29sdW1uXzA1NCBURVhULCBjb2x1bW5fMDU1IFRFWFQsIGNvbHVtbl8wNTYgVEVYVCwgY29sdW1uXzA1NyBURVhULCBjb2x1bW5fMDU4IFRFWFQsIGNvbHVtbl8wNTkgVEVYVCwgY29sdW1uXzA2MCBURVhULCBjb2x1bW5fMDYxIFRFWFQsIGNvbHVtbl8wNjIgVEVYVCwgY29sdW1uXzA2MyBURVhULCBjb2x1bW5fMDY0IFRFWFQsIGNvbHVtbl8wNjUgVEVYVCwgY29sdW1uXzA2NiBURVhULCBjb2x1bW5fMDY3IFRFWFQsIGNvbHVtbl8wNjggVEVYVCwgY29sdW1uXzA2OSBURVhULCBjb2x1bW5fMDcwIFRFWFQsIGMAAAAAb2x1bW5fMDcxIFRFWFQsIGNvbHVtbl8wNzIgVEVYVCwgY29sdW1uXzA3MyBURVhULCBjb2x1bW5fMDc0IFRFWFQsIGNvbHVtbl8wNzUgVEVYVCwgY29sdW1uXzA3NiBURVhULCBjb2x1bW5fMDc3IFRFWFQsIGNvbHVtbl8wNzggVEVYVCwgY29sdW1uXzA3OSBURVhULCBjb2x1bW5fMDgwIFRFWFQsIGNvbHVtbl8wODEgVEVYVCwgY29sdW1uXzA4MiBURVhULCBjb2x1bW5fMDgzIFRFWFQsIGNvbHVtbl8wODQgVEVYVCwgY29sdW1uXzA4NSBURVhULCBjb2x1bW5fMDg2IFRFWFQsIGNvbHVtbl8wODcgVEVYVCwgY29sdW1uXzA4OCBURVhULCBjb2x1bW5fMDg5IFRFWFQsIGNvbHVtbl8wOTAgVEVYVCwgY29sdW1uXzA5MSBURVhULCBjb2x1bW5fMDkyIFRFWFQsIGNvbHVtbl8wOTMgVEVYVCwgY29sdW1uXzA5NCBURVhULCBjb2x1bW5fMDk1IFRFWFQsIGNvbHVtbl8wOTYgVEVYVCwgY29sdW1uXzA5NyBURVhULCBjb2x1bW5fMDk4IFRFWFQsIGNvbHVtbl8wOTkgVEVYVCwgY29sdW1uXzEwMCBURVhUKQ0AAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?) }
+        catch { std.Malformed { .. } => .None }
+    decoded ?? []
+}
+
+test "the local payload size follows the SQLite overflow formula" {
+    // 512-byte pages: U - 35 = 477 bytes fit locally.
+    assert local_payload_size(100u64, 512u64) == 100u64
+    assert local_payload_size(477u64, 512u64) == 477u64
+    // M = ((512 - 12) * 32 / 255) - 23 = 39; K = 39 + ((478 - 39) % 508) = 478 > 477, so 39.
+    assert local_payload_size(478u64, 512u64) == 39u64
+    assert local_payload_size(1000u64, 512u64) == 39u64
+    // P = 547: K = 39 + ((547 - 39) % 508) = 39 + 508 % 508 = 39 -> still M.
+    assert local_payload_size(547u64, 512u64) == 39u64
+}
+
+test "a schema record that spills onto overflow pages is read whole" {
+    let bytes: Vec<u8> = sqlite_overflow_fixture()
+    let objects: Option<Vec<SqliteObject>> = sqlite_objects(bytes.view_of())
+    assert objects is .Some(_)
+    let .Some(list) = objects else { return }
+    assert list.len() == 2u64
+    let names: Vec<str> = []
+    for o in list {
+        names.push(o.name.clone())
+    }
+    assert names.contains("wide")
+    assert names.contains("small")
+    let wide: str = ""
+    for o in list {
+        if o.name == "wide" { wide = o.sql.clone() }
+    }
+    assert wide.len() == 1717u64
+    let cols: Vec<str> = sqlite_columns(wide)
+    assert cols.len() == 100u64
+    assert cols[0] == "column_001"
+    assert cols[99] == "column_100"
+}
+
+test "a broken overflow chain is refused instead of half-read" {
+    let bytes: Vec<u8> = sqlite_overflow_fixture()
+    let page_size: u64 = 512u64
+    let page: [u8] = bytes[0u64..page_size]
+    let cell_count: u64 = (fastrea.core.u16_be(page, 103u64) ?? 0u16).to_u64()
+    assert cell_count == 2u64
+    // The first cell of page 1 is the `wide` row: its payload spills onto overflow page 3.
+    let cell_off: u64 = (fastrea.core.u16_be(page, 108u64) ?? 0u16).to_u64()
+    let size_field: Option<(u64, u64)> = sqlite_varint(page, cell_off)
+    let .Some((payload_size, after_size)) = size_field else { assert false; return }
+    let rowid_field: Option<(u64, u64)> = sqlite_varint(page, after_size)
+    let .Some((_, payload_at)) = rowid_field else { assert false; return }
+    let local: u64 = local_payload_size(payload_size, page_size)
+    let pointer_at: u64 = payload_at + local
+    assert pointer_at + 4u64 <= page_size
+    let next_page: u64 = (fastrea.core.u32_be(page, pointer_at) ?? 0u32).to_u64()
+    assert next_page == 3u64
+
+    // Point the chain at page 0xFFFF, past the end of the file: the walk must refuse.
+    let bad: Vec<u8> = bytes.clone()
+    bad[pointer_at] = 0x00u8
+    bad[pointer_at + 1u64] = 0x00u8
+    bad[pointer_at + 2u64] = 0xFFu8
+    bad[pointer_at + 3u64] = 0xFFu8
+    assert sqlite_objects(bad.view_of()) is .None
+
+    // A chain that ends before the payload is complete (next-page number 0) must be refused
+    // instead of yielding a half record.
+    let truncated: Vec<u8> = bytes.clone()
+    let overflow_page_at: u64 = (next_page - 1u64) * page_size
+    truncated[overflow_page_at] = 0x00u8
+    truncated[overflow_page_at + 1u64] = 0x00u8
+    truncated[overflow_page_at + 2u64] = 0x00u8
+    truncated[overflow_page_at + 3u64] = 0x00u8
+    assert sqlite_objects(truncated.view_of()) is .None
 }

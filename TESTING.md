@@ -2,8 +2,8 @@
 
 ```sh
 blood check .                # type and ownership check of the whole package
-blood test --engine vm .     # 73 tests, no native build needed
-blood test .                 # the same 73 tests on the native engine (needs Clang)
+blood test --engine vm .     # 76 tests, no native build needed
+blood test .                 # the same 76 tests on the native engine (needs Clang)
 ```
 
 The `--engine vm` engine runs the tests in Blood's BIR VM, so the suite runs on a machine
@@ -19,7 +19,7 @@ without Clang. Every test is pure: it builds its fixture bytes in the test itsel
 | `analysis/native.blood` | 6 | ELF64 header summary, truncated refusal, non-native input, name tables, ELF symbol table, refusals |
 | `analysis/android.blood` | 4 | APK inventory, name classification, unreadable container, DEX header |
 | `analysis/axml.blood` | 3 | binary manifest: package, version, SDK, permissions, components; refusals |
-| `analysis/sqlite.blood` | 5 | header validation, schema walk, columns, refusals, varint |
+| `analysis/sqlite.blood` | 10 | header validation, schema walk, columns, varint, local payload formula, overflow-chain read, broken/truncated chain refusal |
 | `analysis/har.blood` | 3 | requests, hosts, statuses, times; refusals; URL split |
 | `analysis/html.blood` | 3 | scripts, stylesheets, routes, source maps, empty document |
 | `analysis/strings.blood` | 3 | extraction, sample cap, binary-only input |
@@ -31,7 +31,7 @@ without Clang. Every test is pure: it builds its fixture bytes in the test itsel
 | `mcp/server.blood` | 5 | initialize, tools/list, tools/call, unreadable path, errors |
 | `cli/main.blood` | 2 | help text, version/doctor text |
 
-Total: 73 tests.
+Total: 76 tests.
 
 ## MCP integration test
 
@@ -59,7 +59,7 @@ Built and run on Debian 12 (x86-64) with the Blood 0.0.30 toolchain and Clang 18
 
 ```sh
 BLOOD_CC=<clang> blood build . -o fast-rea     # ok: built fastrea.cli.main -> fast-rea
-blood test .                                   # 73 picked, 73 passed, 0 failed
+blood test .                                   # 76 picked, 76 passed, 0 failed
 ./fast-rea --version
 ./fast-rea inspect /usr/bin/true               # ELF: headers, sections, imports, strings
 ./fast-rea inspect data.db                     # SQLite: header + schema
