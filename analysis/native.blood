@@ -248,3 +248,171 @@ test "machine and type names cover the common codes and say unknown otherwise" {
     assert pe_machine_name(0x8664u16) == "x86-64"
     assert macho_cpu_name(0x0100_000Cu32) == "arm64"
 }
+
+/// One ELF symbol-table entry.
+@derive(Eq, Show)
+pub struct ElfSymbol {
+    /// Symbol name.
+    pub name: str,
+    /// `function` or `object` (other symbol types are counted but not kept).
+    pub kind: str,
+    /// `local`, `global` or `weak`.
+    pub binding: str,
+    /// `st_value`: the symbol's address.
+    pub value: u64,
+    /// `st_size` in bytes.
+    pub size: u64,
+}
+
+/// What the ELF symbol tables (`SHT_SYMTAB`, `SHT_DYNSYM`) say.
+@derive(Eq, Show)
+pub struct ElfSymbols {
+    /// Symbol tables read.
+    pub tables: u64,
+    /// Entries across every table.
+    pub total: u64,
+    /// Defined function symbols, capped at [[MAX_ELF_SYMBOLS]].
+    pub functions: Vec<ElfSymbol>,
+    /// Defined object symbols, capped at [[MAX_ELF_SYMBOLS]].
+    pub objects: Vec<ElfSymbol>,
+    /// Names of undefined global symbols (references to other images), capped.
+    pub undefined: Vec<str>,
+}
+
+/// The most symbols of one kind that one analysis keeps.
+pub const MAX_ELF_SYMBOLS: u64 = 500
+
+priv const SHT_SYMTAB: u32 = 2
+priv const SHT_STRTAB: u32 = 3
+priv const SHT_DYNSYM: u32 = 11
+priv const ELF64_SYM_SIZE: u64 = 24
+
+/// The binding name of the `st_info` high nibble.
+fn elf_binding_name(info: u8) -> str {
+    let bind: u8 = info >> 4u8
+    if bind == 0u8 { return "local".clone() }
+    if bind == 1u8 { return "global".clone() }
+    if bind == 2u8 { return "weak".clone() }
+    "other".clone()
+}
+
+/// Reads every symbol table of an ELF64 image. Answers `None` when the image does not parse.
+pub fn elf_symbols(bytes: [u8]) -> Option<ElfSymbols> {
+    let parsed: Option<binfmt.Elf64File> = binfmt.parse_elf64(bytes)
+    let .Some(file) = parsed else { return .None }
+    let functions: Vec<ElfSymbol> = []
+    let objects: Vec<ElfSymbol> = []
+    let undefined: Vec<str> = []
+    let tables: u64 = 0
+    let total: u64 = 0
+    let section_count: u64 = file.shdrs.len()
+    for i in 0..section_count {
+        let sh: binfmt.Shdr = file.shdrs[i]
+        if sh.sh_type != SHT_SYMTAB && sh.sh_type != SHT_DYNSYM { continue }
+        let link: u64 = sh.sh_link.to_u64()
+        if link >= section_count { continue }
+        let strtab: binfmt.Shdr = file.shdrs[link]
+        if strtab.sh_type != SHT_STRTAB { continue }
+        let entry_size: u64 = if sh.sh_entsize == 0u64 { ELF64_SYM_SIZE } else { sh.sh_entsize }
+        if entry_size < ELF64_SYM_SIZE { continue }
+        tables = tables + 1u64
+        let count: u64 = sh.sh_size / entry_size
+        for j in 0..count {
+            let at: u64 = sh.sh_offset + j * entry_size
+            let name_at: Option<u32> = fastrea.core.u32_le(bytes, at)
+            let info: Option<u8> = fastrea.core.span(bytes, at + 4u64, 1u64).map { move b => b[0u64] }
+            let section_index: Option<u16> = fastrea.core.u16_le(bytes, at + 6u64)
+            let value: Option<u64> = fastrea.core.u64_le(bytes, at + 8u64)
+            let size: Option<u64> = fastrea.core.u64_le(bytes, at + 16u64)
+            let (.Some(name_offset), .Some(info_byte), .Some(shndx), .Some(sym_value), .Some(sym_size)) =
+                (name_at, info, section_index, value, size) else { continue }
+            if name_offset == 0u32 { continue }
+            let name_pos: Option<u64> = fastrea.core.checked_add(strtab.sh_offset, name_offset.to_u64())
+            let .Some(name_at_pos) = name_pos else { continue }
+            let name: Option<str> = fastrea.core.cstr(bytes, name_at_pos, 512u64)
+            let .Some(symbol_name) = name else { continue }
+            if symbol_name.len() == 0u64 { continue }
+            total = total + 1u64
+            if shndx == 0u16 {
+                let binding: str = elf_binding_name(info_byte)
+                if binding != "local" && undefined.len() < MAX_ELF_SYMBOLS {
+                    undefined.push(symbol_name.clone())
+                }
+                continue
+            }
+            let kind_bits: u8 = info_byte & 0xfu8
+            let kind: str = if kind_bits == 2u8 { "function".clone() } else if kind_bits == 1u8 { "object".clone() } else { "other".clone() }
+            if kind == "other" { continue }
+            let entry: ElfSymbol = ElfSymbol {
+                name: symbol_name.clone(),
+                kind: kind.clone(),
+                binding: elf_binding_name(info_byte),
+                value: sym_value,
+                size: sym_size,
+            }
+            if kind == "function" {
+                if functions.len() < MAX_ELF_SYMBOLS { functions.push(entry.clone()) }
+            } else {
+                if objects.len() < MAX_ELF_SYMBOLS { objects.push(entry.clone()) }
+            }
+        }
+    }
+    .Some(ElfSymbols {
+        tables: tables,
+        total: total,
+        functions: functions.clone(),
+        objects: objects.clone(),
+        undefined: undefined.clone(),
+    })
+}
+
+/// The exported (defined external) symbol names of a Mach-O 64 image, through `binfmt`.
+pub fn macho_exported_symbols(bytes: [u8]) -> Option<Vec<str>> {
+    let parsed: Option<binfmt.Mach64File> = binfmt.parse_macho64(bytes)
+    let .Some(file) = parsed else { return .None }
+    binfmt.defined_external_symbols(bytes, file)
+}
+
+/// The names of the exported (global or weak) function symbols.
+pub fn elf_exported_functions(symbols: ElfSymbols) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in symbols.functions {
+        if f.binding != "local" { out.push(f.name.clone()) }
+    }
+    out
+}
+
+/// An ELF64 relocatable object with a four-entry `.symtab` (`helper` local, `demo_add` global
+/// function, `global_var` global object) for the tests.
+pub fn elf_symbols_fixture() -> Vec<u8> {
+    let b64: str = "f0VMRgIBAQAAAAAAAAAAAAEAPgABAAAAAAAAAAAAAAAAAAAAAAAAANgAAAAAAAAAAAAAAEAAAAAAAEAABAADAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAoAAAACAAEAABAAAAAAAAAgAAAAAAAAAAEAAAASAAEAQBAAAAAAAAAwAAAAAAAAABEAAAARAAEAACAAAAAAAAAIAAAAAAAAAABkZW1vX2FkZABoZWxwZXIAZ2xvYmFsX3ZhcgAALnN5bXRhYgAuc3RydGFiAC5zaHN0cnRhYgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAACAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAYAAAAAAAAAACAAAAAQAAAAgAAAAAAAAAGAAAAAAAAAAJAAAAAwAAAAAAAAAAAAAAAAAAAAAAAACgAAAAAAAAABwAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAEQAAAAMAAAAAAAAAAAAAAAAAAAAAAAAAvAAAAAAAAAAbAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAA=="
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?) }
+        catch { std.Malformed { .. } => .None }
+    decoded ?? []
+}
+
+test "reads the symbol table of an ELF64 object" {
+    let bytes: Vec<u8> = elf_symbols_fixture()
+    let parsed: Option<ElfSymbols> = elf_symbols(bytes.view_of())
+    assert parsed is .Some(_)
+    let .Some(symbols) = parsed else { return }
+    assert symbols.tables == 1u64
+    assert symbols.functions.len() == 2u64
+    assert symbols.objects.len() == 1u64
+    assert symbols.undefined.len() == 0u64
+    let names: Vec<str> = []
+    for f in symbols.functions { names.push(f.name.clone()) }
+    assert names.contains("demo_add")
+    assert names.contains("helper")
+    let exported: Vec<str> = elf_exported_functions(symbols)
+    assert exported.len() == 1u64
+    assert exported[0] == "demo_add"
+}
+
+test "a truncated or non-ELF image has no symbol table" {
+    let bytes: Vec<u8> = elf_symbols_fixture()
+    let cut: Vec<u8> = bytes.slice(0u64, 120u64)
+    assert elf_symbols(cut.view_of()) is .None
+    let text: Vec<u8> = std.bytes.of_str("not an elf")
+    assert elf_symbols(text.view_of()) is .None
+}

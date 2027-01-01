@@ -34,8 +34,20 @@ pub fn method_for(tool: str) -> str {
     "none".clone()
 }
 
+/// The first `max` names of `names`, joined with `, `, plus a count of the rest.
+pub fn sample_names(names: Vec<str>, max: u64) -> str {
+    let out: str = ""
+    for i in 0..names.len() {
+        if i >= max { break }
+        if i > 0u64 { out.push(", ") }
+        out.push(names[i].clone())
+    }
+    if names.len() > max { out.push(", ...") }
+    out
+}
+
 /// Native artifact analysis: format, architecture, entry point, sections, imports, strings,
-/// debug sections and relocation tables.
+/// debug sections, relocation tables and the symbol table.
 pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
     let findings: Vec<fastrea.evidence.Finding> = []
     let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
@@ -96,10 +108,38 @@ pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding>
                 "sections named .rela* or .rel* in the section table",
             ))
         }
+        let symbols: Option<ElfSymbols> = elf_symbols(bytes)
+        if symbols is .Some(sym) {
+            findings.push(fastrea.evidence.observed(
+                "${sym.functions.len()} function symbols and ${sym.objects.len()} object symbols across ${sym.tables} symbol table(s)",
+                "ELF .symtab / .dynsym entries",
+            ))
+            let exported: Vec<str> = elf_exported_functions(sym)
+            if exported.len() > 0u64 {
+                findings.push(fastrea.evidence.observed(
+                    "${exported.len()} exported functions: ${sample_names(exported, 5u64)}",
+                    "global and weak FUNC symbols in the symbol table",
+                ))
+            }
+            if sym.undefined.len() > 0u64 {
+                findings.push(fastrea.evidence.observed(
+                    "${sym.undefined.len()} undefined symbols: ${sample_names(sym.undefined, 5u64)}",
+                    "symbols with no section (shndx 0): references to other images",
+                ))
+            }
+        }
         findings.push(fastrea.evidence.unsupported(
             "call graph and function bodies",
             "no disassembler provider is configured; this build reads headers and tables only",
         ))
+    } else if id.format == "Mach-O" {
+        let exported: Option<Vec<str>> = macho_exported_symbols(bytes)
+        if exported is .Some(names) {
+            findings.push(fastrea.evidence.observed(
+                "${names.len()} exported symbols: ${sample_names(names, 5u64)}",
+                "LC_SYMTAB defined external symbols",
+            ))
+        }
     } else if id.format == "ZIP" {
         let inventory: Option<ApkInventory> = apk_inventory(bytes)
         if inventory is .Some(inv) {
@@ -148,6 +188,24 @@ pub fn analyze_source(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
         "${summary.functions.len()} function declarations and ${summary.types.len()} type declarations",
         "declaration lines naming a function (fn, def, function) or a type (class, struct, enum, interface, trait)",
     ))
+    if summary.functions.len() > 0u64 {
+        findings.push(fastrea.evidence.derived(
+            "functions: ${sample_names(summary.functions, 8u64)}",
+            "names read from the declaration lines",
+        ))
+    }
+    if summary.types.len() > 0u64 {
+        findings.push(fastrea.evidence.derived(
+            "types: ${sample_names(summary.types, 8u64)}",
+            "names read from the declaration lines",
+        ))
+    }
+    if summary.dependencies.len() > 0u64 {
+        findings.push(fastrea.evidence.observed(
+            "${summary.dependencies.len()} import targets: ${sample_names(summary.dependencies, 8u64)}",
+            "module specifiers of the import lines (quoted strings, or the token after the keyword)",
+        ))
+    }
     findings.push(fastrea.evidence.unsupported(
         "call graph and resolved dependencies",
         "the scan reads lines; resolving imports needs a parser for ${summary.language}",
@@ -177,6 +235,10 @@ pub fn analyze_android(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> 
     findings.push(fastrea.evidence.observed(
         "resource table present: ${if inv.has_resources { "yes" } else { "no" }}",
         "resources.arsc entry in the archive",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${inv.resource_entries} resource entries under res/, ${inv.asset_entries} under assets/",
+        "archive entry names; resources.arsc is ${inv.resource_table_size} bytes uncompressed",
     ))
     findings.push(fastrea.evidence.observed(
         "${inv.dex_files.len()} DEX files and ${inv.native_libs.len()} native libraries",
@@ -505,6 +567,23 @@ test "inspect_project classifies a path list" {
     assert md.contains("4 files under demo/")
     assert md.contains("TypeScript: 2 files")
     assert md.contains("dependency manifest package.json")
+}
+
+test "inspect_artifact reads the ELF symbol table" {
+    let bytes: Vec<u8> = elf_symbols_fixture()
+    let findings: Vec<fastrea.evidence.Finding> = run("inspect_artifact", "demo.o", bytes.view_of())
+    let md: str = fastrea.reports.markdown("demo.o", findings)
+    assert md.contains("2 function symbols and 1 object symbols across 1 symbol table(s)")
+    assert md.contains("1 exported functions: demo_add")
+}
+
+test "analyze_source names the symbols and the import targets" {
+    let text: Vec<u8> = std.bytes.of_str("import os\nfrom .util import helper\n\ndef main():\n    pass\n\nclass Thing:\n    pass\n")
+    let findings: Vec<fastrea.evidence.Finding> = run("analyze_source", "app/main.py", text.view_of())
+    let md: str = fastrea.reports.markdown("app/main.py", findings)
+    assert md.contains("functions: main")
+    assert md.contains("types: Thing")
+    assert md.contains("2 import targets: os, .util")
 }
 
 test "generate_report picks the analysis that fits the artifact" {

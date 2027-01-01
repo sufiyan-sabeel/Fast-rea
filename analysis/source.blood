@@ -21,6 +21,43 @@ pub struct SourceSummary {
     pub functions: Vec<str>
     /// Names declared by a type declaration line (`class`, `struct`, `enum`, `interface`, `trait`).
     pub types: Vec<str>
+    /// The module specifiers the import lines name, in file order (`./util`, `std::io`, `os`).
+    pub dependencies: Vec<str>
+}
+
+/// The module specifier an import line names: the first quoted string, or the token after the
+/// keyword when the line has no quotes. Answers `""` when the line names nothing.
+pub fn dependency_of_line(line: str) -> str {
+    let quote: u8 = 0u8
+    for i in 0..line.len() {
+        let b: u8 = line.byte(i)
+        if b == 34u8 || b == 39u8 {
+            quote = b
+            let start: u64 = i + 1u64
+            for j in 0..(line.len() - start) {
+                if line.byte(start + j) == quote {
+                    return line[start..start + j].clone()
+                }
+            }
+            return "".clone()
+        }
+    }
+    // No quotes: `use std::io`, `import os`, `from pkg import x`.
+    let text: str = line.trim()
+    let prefixes: Vec<str> = ["use ".clone(), "import ".clone(), "from ".clone(), "using ".clone()]
+    for prefix in prefixes {
+        if text.starts_with(prefix) {
+            let rest: str = text[prefix.len()..text.len()].trim()
+            let out: str = ""
+            for k in 0..rest.len() {
+                let b: u8 = rest.byte(k)
+                if b == 32u8 || b == 9u8 { break }
+                out.push_byte(b)
+            }
+            return out
+        }
+    }
+    "".clone()
 }
 
 /// The language name for a file path, from its extension.
@@ -122,13 +159,18 @@ pub fn summarize_source(path: str, text: str) -> SourceSummary {
     let exports: Vec<str> = []
     let functions: Vec<str> = []
     let types: Vec<str> = []
+    let dependencies: Vec<str> = []
     let count: u64 = 0
     for raw in lines_list {
         let line: str = raw.trim()
         if line.len() == 0u64 { continue }
         count += 1u64
         let clipped: str = if line.len() > MAX_LINE_CHARS { line[0u64..MAX_LINE_CHARS].clone() } else { line.clone() }
-        if is_import_line(line) { imports.push(clipped.clone()) }
+        if is_import_line(line) {
+            imports.push(clipped.clone())
+            let target: str = dependency_of_line(line)
+            if target.len() > 0u64 && !dependencies.contains(target) { dependencies.push(target.clone()) }
+        }
         if is_declaration_line(line) {
             exports.push(clipped.clone())
             let (kind, name) = declared_name(line)
@@ -143,6 +185,7 @@ pub fn summarize_source(path: str, text: str) -> SourceSummary {
         exports: exports.clone(),
         functions: functions.clone(),
         types: types.clone(),
+        dependencies: dependencies.clone(),
     }
 }
 
@@ -163,6 +206,18 @@ test "scans a Blood file" {
     assert s.language == "Blood"
     assert s.exports.len() == 1u64
     assert s.exports[0] == "pub fn main() {"
+}
+
+test "import lines yield module specifiers" {
+    let text: str = "import { readFile } from \"node:fs\"\nimport os\nfrom .util import helper\nuse std::io\n#include \"local.h\"\n"
+    let s: SourceSummary = summarize_source("src/app.ts", text)
+    assert s.dependencies.len() == 5u64
+    assert s.dependencies[0] == "node:fs"
+    assert s.dependencies[1] == "os"
+    assert s.dependencies[2] == ".util"
+    assert s.dependencies[3] == "std::io"
+    assert s.dependencies[4] == "local.h"
+    assert dependency_of_line("let x = 1") == ""
 }
 
 test "unknown extensions and empty text are answered, not guessed" {

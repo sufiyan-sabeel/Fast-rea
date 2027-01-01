@@ -2,8 +2,8 @@
 
 ```sh
 blood check .                # type and ownership check of the whole package
-blood test --engine vm .     # 68 tests, no native build needed
-blood test .                 # the same 68 tests on the native engine (needs Clang)
+blood test --engine vm .     # 73 tests, no native build needed
+blood test .                 # the same 73 tests on the native engine (needs Clang)
 ```
 
 The `--engine vm` engine runs the tests in Blood's BIR VM, so the suite runs on a machine
@@ -13,23 +13,37 @@ without Clang. Every test is pure: it builds its fixture bytes in the test itsel
 | --- | --- | --- |
 | `core/bytes.blood` | 5 | bounds-checked reads, hex, `cstr`, FNV-1a |
 | `core/json.blood` | 2 | JSON escaping, object/array joining |
-| `evidence/model.blood` | 2 | constructors, certainty counting |
+| `evidence/model.blood` | 2 | constructors, certainty counting, source and method stamping |
 | `artifacts/identify.blood` | 5 | ELF, PE, Mach-O vs Java, text/data fallback, SQLite |
-| `artifacts/zip.blood` | 4 | stored entry, truncated/non-ZIP refusal, directory entries, entry bytes |
-| `analysis/native.blood` | 4 | ELF64 header summary, truncated refusal, non-native input, name tables |
+| `artifacts/zip.blood` | 3 | stored entry, truncated/non-ZIP refusal, directory entries |
+| `analysis/native.blood` | 6 | ELF64 header summary, truncated refusal, non-native input, name tables, ELF symbol table, refusals |
 | `analysis/android.blood` | 4 | APK inventory, name classification, unreadable container, DEX header |
-| `analysis/axml.blood` | 5 | binary manifest: package, version, SDK, permissions, components; refusals |
+| `analysis/axml.blood` | 3 | binary manifest: package, version, SDK, permissions, components; refusals |
 | `analysis/sqlite.blood` | 5 | header validation, schema walk, columns, refusals, varint |
 | `analysis/har.blood` | 3 | requests, hosts, statuses, times; refusals; URL split |
 | `analysis/html.blood` | 3 | scripts, stylesheets, routes, source maps, empty document |
 | `analysis/strings.blood` | 3 | extraction, sample cap, binary-only input |
-| `analysis/source.blood` | 3 | TypeScript scan, Blood scan, unknown extension |
+| `analysis/source.blood` | 4 | TypeScript scan, Blood scan, import targets, unknown extension |
 | `analysis/project.blood` | 2 | classification, base names, noise directories |
-| `analysis/tools.blood` | 10 | every tool, method stamping, report dispatch, unsupported, JSON |
-| `reports/markdown.blood` | 4 | Markdown table escaping, method column, JSON result |
+| `analysis/tools.blood` | 12 | every tool, method stamping, report dispatch, symbol findings, dependency findings, unsupported, JSON |
+| `reports/markdown.blood` | 2 | Markdown table escaping, method column, JSON result |
 | `providers/registry.blood` | 2 | availability flags, registry JSON |
 | `mcp/server.blood` | 5 | initialize, tools/list, tools/call, unreadable path, errors |
 | `cli/main.blood` | 2 | help text, version/doctor text |
+
+Total: 73 tests.
+
+## MCP integration test
+
+`tests/mcp_client_test.py` connects the official MCP Python client SDK to `fast-rea mcp` over
+stdio and runs the handshake end to end (initialize, tools/list, tools/call, an unimplemented
+tool, an unreadable path, an unknown tool). It needs the built binary and `pip install mcp`:
+
+```sh
+python3 tests/mcp_client_test.py ./fast-rea     # 13 checks
+```
+
+CI runs it in the `build` job after the binary is built.
 
 ## Fixtures
 
@@ -45,7 +59,7 @@ Built and run on Debian 12 (x86-64) with the Blood 0.0.30 toolchain and Clang 18
 
 ```sh
 BLOOD_CC=<clang> blood build . -o fast-rea     # ok: built fastrea.cli.main -> fast-rea
-blood test .                                   # 68 picked, 68 passed, 0 failed
+blood test .                                   # 73 picked, 73 passed, 0 failed
 ./fast-rea --version
 ./fast-rea inspect /usr/bin/true               # ELF: headers, sections, imports, strings
 ./fast-rea inspect data.db                     # SQLite: header + schema

@@ -46,4 +46,24 @@ document: `{"tool","path","ok","findings":[{"claim","certainty","detail","source
 
 An unreadable path answers a normal result whose finding is `Unsupported` ("artifact not
 read"), not a protocol error: the request was valid, the answer is that nothing could be
-observed. Several requests in one stdin stream are answered in order, one line each.
+observed.
+
+## Transport
+
+`fast-rea mcp` reads stdin a chunk at a time and answers every complete line as soon as it
+arrives, so a client that waits for one response before sending the next request does not
+deadlock. Requests are answered in order, one JSON line each; a notification gets no reply;
+end of input ends the server.
+
+## Integration test
+
+`tests/mcp_client_test.py` drives the server with the official MCP Python client SDK:
+
+```sh
+pip install mcp
+python3 tests/mcp_client_test.py ./fast-rea     # 13 checks
+```
+
+It covers `initialize`, `tools/list` (nine tools, each with an input schema requiring
+`path`), `tools/call` for `inspect_database` and `analyze_source`, an unimplemented tool, an
+unreadable path and an unknown tool (JSON-RPC error). CI runs it after the binary is built.

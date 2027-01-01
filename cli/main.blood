@@ -74,20 +74,45 @@ fn project_listing(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError
     out
 }
 
-/// Runs the `mcp` verb: read the request lines, answer each one, until stdin ends.
-fn serve_mcp() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    let input: std.bytes.Bytes = std.bytes.Bytes.new()
-    let n: u64 = std.sys.Stdio.read_in(mut input)?
-    if n == 0u64 { return () }
-    let text: str = std.bytes.Bytes.to_str(input) ?? ""
-    for line in text.lines() {
-        let trimmed: str = line.trim()
-        if trimmed.len() == 0u64 { continue }
-        let answer: str = fastrea.mcp.handle(trimmed, { path => .Some(std.sys.Fs.read(path) ?? []) })
-        if answer.len() > 0u64 {
-            std.sys.Stdio.write_out("$answer\n")?
-        }
+/// Answers one JSON-RPC line: nothing for a notification, one response line otherwise.
+fn answer_line(line: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    if line.len() == 0u64 { return () }
+    let answer: str = fastrea.mcp.handle(line, { path => try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None } })
+    if answer.len() > 0u64 {
+        std.sys.Stdio.write_out("$answer\n")?
     }
+}
+
+/// Runs the `mcp` verb: answer each JSON-RPC line as it arrives, until stdin ends.
+///
+/// Reads a chunk at a time and answers every complete line in it before reading again, so a
+/// client that waits for one response before sending the next request does not deadlock on a
+/// server that waits for end-of-input.
+fn serve_mcp() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pending: str = ""
+    loop (round: u64 = 0u64) {
+        let before: u64 = buf.len()
+        let n: u64 = std.sys.Stdio.read_in(mut buf)?
+        if n == 0u64 { break }
+        let after: u64 = buf.len()
+        if after > before {
+            pending.push(std.text.from_utf8_lossy(buf.view_range(before, after)))
+        }
+        loop (k: u64 = 0u64) {
+            let newline: Option<u64> = try { .Some(std.text.find(pending, "\n")?) } catch { std.NotFound { .. } => .None }
+            if newline is .Some(cut) {
+                let line: str = pending[0u64..cut].trim().clone()
+                pending = pending[cut + 1u64..pending.len()].clone()
+                answer_line(line)?
+                continue(k + 1u64)
+            }
+            break
+        }
+        continue(round + 1u64)
+    }
+    let tail: str = pending.trim().clone()
+    if tail.len() > 0u64 { answer_line(tail)? }
 }
 
 /// The `init` verb: write `.fast-rea/project.json` under the current directory.

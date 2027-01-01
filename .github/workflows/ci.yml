@@ -66,6 +66,11 @@ jobs:
       - name: Native test run
         run: blood test .
 
+      - name: MCP client handshake test
+        run: |
+          python3 -m pip install --quiet mcp
+          python3 tests/mcp_client_test.py ./fast-rea
+
       - name: Smoke test the binary
         run: |
           set -eu

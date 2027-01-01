@@ -24,6 +24,12 @@ pub struct ApkInventory {
     pub has_manifest: bool
     /// Whether `resources.arsc` is listed.
     pub has_resources: bool
+    /// Entries under `res/` (layouts, drawables, values, ...).
+    pub resource_entries: u64
+    /// Entries under `assets/`.
+    pub asset_entries: u64
+    /// Uncompressed size of `resources.arsc`, or 0 when the archive has none.
+    pub resource_table_size: u64
 }
 
 fn push_unique(mut list: Vec<str>, value: str) {
@@ -64,12 +70,20 @@ pub fn apk_inventory(bytes: [u8]) -> Option<ApkInventory> {
     let signature_files: Vec<str> = []
     let has_manifest: bool = false
     let has_resources: bool = false
+    let resource_entries: u64 = 0
+    let asset_entries: u64 = 0
+    let resource_table_size: u64 = 0
     for e in list {
         if e.is_directory { continue }
         if is_dex_file(e.name) { dex_files.push(e.name.clone()) }
         if is_signature_file(e.name) { signature_files.push(e.name.clone()) }
         if e.name == "AndroidManifest.xml" { has_manifest = true }
-        if e.name == "resources.arsc" { has_resources = true }
+        if e.name == "resources.arsc" {
+            has_resources = true
+            resource_table_size = e.uncompressed_size
+        }
+        if e.name.starts_with("res/") { resource_entries = resource_entries + 1u64 }
+        if e.name.starts_with("assets/") { asset_entries = asset_entries + 1u64 }
         let abi: Option<str> = abi_of_lib_entry(e.name)
         if abi is .Some(found) {
             native_libs.push(e.name.clone())
@@ -84,6 +98,9 @@ pub fn apk_inventory(bytes: [u8]) -> Option<ApkInventory> {
         signature_files: signature_files.clone(),
         has_manifest,
         has_resources,
+        resource_entries: resource_entries,
+        asset_entries: asset_entries,
+        resource_table_size: resource_table_size,
     })
 }
 
