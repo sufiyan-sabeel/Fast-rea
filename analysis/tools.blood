@@ -37,11 +37,11 @@ pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding>
     if summary is .Some(s) {
         findings.push(fastrea.evidence.observed(
             "architecture is ${s.arch} (${s.bits}-bit)",
-            "machine field of the $s.format header",
+            "machine field of the ${s.format} header",
         ))
         findings.push(fastrea.evidence.observed(
             "entry point is 0x${fastrea.core.hex_u64(s.entry, 16u64)}",
-            "entry field of the $s.format header",
+            "entry field of the ${s.format} header",
         ))
         findings.push(fastrea.evidence.observed(
             "${s.sections.len()} sections listed",

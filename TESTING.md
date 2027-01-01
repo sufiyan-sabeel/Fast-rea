@@ -32,9 +32,32 @@ All fixtures are synthetic and built in code: a 64-byte ELF64 header
 short source files as strings. No real binary, no malware sample and no user file is
 checked in.
 
+## Build verification
+
+The binary was built and run on Debian 12 (x86-64) with the Blood 0.0.30 toolchain and
+Clang 18.1.8:
+
+```sh
+BLOOD_CC=<clang> blood build . -o fast-rea     # ok: built fastrea.cli.main -> fast-rea
+blood test .                                   # 42 picked, 42 passed, 0 failed (native engine)
+./fast-rea --version                           # fast-rea 0.1.0 (Blood implementation, ...)
+./fast-rea --help
+./fast-rea providers
+./fast-rea doctor
+./fast-rea inspect /usr/bin/true               # the transcript in docs/assets/cli-screenshot.png
+echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./fast-rea mcp
+```
+
+The binary is 375 200 bytes. `fast-rea inspect /usr/bin/true` reports 8 findings (7 observed,
+1 unsupported) on the real 35 664-byte ELF binary.
+
+Two defects were found by running the built binary and fixed in the same change: two
+findings interpolated the whole `NativeSummary` instead of `${s.format}`, and the MCP
+`inputSchema` nested `{"path":{"path":{...}}}`.
+
 ## What is not tested
 
-- The native binary itself: this build was verified with `blood check` and
-  `blood test --engine vm`; a Clang build could not be produced in the environment where
-  the code was written, so the CLI has not been run end to end.
-- Real-world binaries beyond the synthetic headers.
+- Real-world binaries beyond `/usr/bin/true` and the synthetic fixtures.
+- Windows and macOS hosts: the build was verified on Linux x86-64 only.
+- The `mcp` verb is exercised with one JSON-RPC line at a time; no MCP client has been
+  connected to it.

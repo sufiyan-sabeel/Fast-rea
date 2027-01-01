@@ -22,22 +22,11 @@ and it answers with findings that say how far each one can be trusted: **observe
 
 One pure analysis engine, two edges over it: a **CLI** and an **MCP server**.
 
-```text
-$ fast-rea inspect ./bin/demo
-# ./bin/demo
+<img src="docs/assets/cli-screenshot.png" alt="fast-rea inspect /usr/bin/true — a Markdown table of findings with a certainty per row" width="900">
 
-Findings: 7 total, 6 observed, 0 derived, 0 hypothesis, 1 unsupported.
+<sub><code>fast-rea inspect /usr/bin/true</code> — the real output of the built binary: seven observed
+findings and one unsupported, each with the evidence behind it.</sub>
 
-| Certainty   | Finding                              | Evidence                                              |
-| ----------- | ------------------------------------ | ----------------------------------------------------- |
-| observed    | format is ELF                        | signature 7f454c46 at offset 0 of ./bin/demo          |
-| observed    | architecture is x86-64 (64-bit)      | machine field of the ELF header                       |
-| observed    | entry point is 0x0000000000401000    | entry field of the ELF header                         |
-| observed    | 3 sections listed                    | section table of the image                            |
-| observed    | program interpreter is /lib64/ld…    | ELF PT_INTERP segment                                 |
-| observed    | 2 shared objects are recorded as…    | ELF DT_NEEDED / Mach-O LC_LOAD_DYLIB entries          |
-| unsupported | call graph and function bodies       | no disassembler provider is configured                |
-```
 
 ## Quick start
 
@@ -164,10 +153,15 @@ only write in the program is `init`, which creates `.fast-rea/project.json`. Det
 ```sh
 blood check .                # type and ownership check of the whole package
 blood test --engine vm .     # 42 tests, no native build needed
+blood test .                 # the same 42 tests on the native engine (needs Clang)
 ```
 
 Fixtures are synthetic and built in code — a 64-byte ELF64 header, a stored ZIP archive,
 short source strings. No real binary is checked in.
+
+The binary was built and run on Debian 12 x86-64 with the Blood 0.0.30 toolchain and
+Clang 18.1.8: `blood build . -o fast-rea` → a 375 KB binary, `blood test .` → 42 passed,
+and the CLI, `providers`, `doctor`, `inspect` and `mcp` verbs were run by hand.
 
 ## License
 

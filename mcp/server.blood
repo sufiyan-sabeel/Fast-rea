@@ -51,7 +51,7 @@ pub fn tools() -> Vec<Tool> {
 /// The input schema every Fast-rea tool publishes.
 fn input_schema() -> str {
     let props: Vec<str> = [
-        "{\"path\":{\"type\":\"string\",\"description\":\"Path of the artifact to analyse\"}}".clone(),
+        "{\"type\":\"string\",\"description\":\"Path of the artifact to analyse\"}".clone(),
     ]
     let keys: Vec<str> = ["type", "properties", "required"]
     let values: Vec<str> = [
@@ -194,6 +194,7 @@ test "tools/list publishes every tool with its input schema" {
     assert out.contains("\"name\":\"inspect_artifact\"")
     assert out.contains("\"name\":\"analyze_android\"")
     assert out.contains("\"required\":[\"path\"]")
+    assert out.contains("\"properties\":{\"path\":{\"type\":\"string\"")
 }
 
 test "tools/call runs the analysis over the loaded bytes" {
