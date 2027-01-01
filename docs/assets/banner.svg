@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="Fast-rea — reverse-engineering analysis, written in Blood">
+  <rect width="1280" height="320" fill="#0b1020"/>
+  <rect x="64" y="48" width="224" height="224" rx="56" fill="#111a33" stroke="#3b82f6" stroke-width="8"/>
+  <g fill="none" stroke="#e6edf7" stroke-width="12" stroke-linecap="round">
+    <path d="M120 120h112"/>
+    <path d="M120 164h76"/>
+    <path d="M120 208h52"/>
+  </g>
+  <circle cx="220" cy="204" r="34" fill="none" stroke="#60a5fa" stroke-width="10"/>
+  <path d="M246 230l28 28" fill="none" stroke="#60a5fa" stroke-width="10" stroke-linecap="round"/>
+  <text x="352" y="150" font-family="Helvetica, Arial, sans-serif" font-size="88" font-weight="700" fill="#e6edf7">fast-rea</text>
+  <text x="352" y="208" font-family="Helvetica, Arial, sans-serif" font-size="32" fill="#93a4c4">reverse-engineering analysis, written in Blood</text>
+  <text x="352" y="252" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="24" fill="#60a5fa">observed · derived · hypothesis · unsupported</text>
+</svg>
