@@ -1,0 +1,388 @@
+/// SQLite database analysis: header validation and schema discovery.
+///
+/// The reader walks the `sqlite_master` table b-tree (page 1 and its children) with the record
+/// format from the SQLite file-format specification. It reads the header and the schema only; it
+/// never decodes row data and never writes. A payload that spills onto an overflow page is
+/// refused rather than half-read.
+namespace fastrea.analysis
+
+/// The 100-byte SQLite database header, as far as Fast-rea reads it.
+@derive(Eq, Show)
+pub struct SqliteHeader {
+    /// Page size in bytes (the `1` encoding means 65 536).
+    pub page_size: u64
+    /// Database size in pages, from the header (0 when the header leaves it to the file size).
+    pub page_count: u64
+    /// Text encoding name: `utf-8`, `utf-16le`, `utf-16be`.
+    pub text_encoding: str
+    /// Schema format number.
+    pub schema_format: u64
+    /// `user_version` pragma value.
+    pub user_version: u64
+    /// `application_id` value.
+    pub application_id: u64
+    /// Library version number that last changed the file.
+    pub sqlite_version: u64
+}
+
+/// One row of `sqlite_master`.
+@derive(Eq, Show)
+pub struct SqliteObject {
+    /// `table`, `index`, `view` or `trigger`.
+    pub kind: str
+    /// Object name.
+    pub name: str
+    /// The table the object belongs to.
+    pub table_name: str
+    /// Root page of the object's b-tree (0 for views and triggers).
+    pub root_page: u64
+    /// The `CREATE` statement, or `-` when the row has none.
+    pub sql: str
+}
+
+/// The largest number of schema rows one analysis returns.
+pub const MAX_SQLITE_OBJECTS: u64 = 4096
+
+/// The depth limit of the `sqlite_master` page walk.
+priv const MAX_PAGE_DEPTH: u64 = 16
+
+/// Whether `bytes` starts with the SQLite 3 file magic.
+pub fn has_sqlite_magic(bytes: [u8]) -> bool {
+    let magic: Vec<u8> = std.bytes.of_str("SQLite format 3\u{0}")
+    fastrea.core.starts_with(bytes, magic.view_of())
+}
+
+/// The database header, or `None` when the magic or a header field is not valid.
+pub fn sqlite_header(bytes: [u8]) -> Option<SqliteHeader> {
+    if !has_sqlite_magic(bytes) { return .None }
+    if bytes.len < 100u64 { return .None }
+    let raw_page_size: Option<u16> = fastrea.core.u16_be(bytes, 16u64)
+    let .Some(size_code) = raw_page_size else { return .None }
+    let page_size: u64 = if size_code == 1u16 { 65_536u64 } else { size_code.to_u64() }
+    if page_size < 512u64 || page_size > 65_536u64 { return .None }
+    if page_size & (page_size - 1u64) != 0u64 { return .None }
+    let encoding_code: u64 = (fastrea.core.u32_be(bytes, 56u64) ?? 0u32).to_u64()
+    let encoding: str = match encoding_code {
+        1u64 => "utf-8"
+        2u64 => "utf-16le"
+        3u64 => "utf-16be"
+        _ => "unknown"
+    }
+    .Some(SqliteHeader {
+        page_size: page_size,
+        page_count: (fastrea.core.u32_be(bytes, 28u64) ?? 0u32).to_u64(),
+        text_encoding: encoding.clone(),
+        schema_format: (fastrea.core.u32_be(bytes, 44u64) ?? 0u32).to_u64(),
+        user_version: (fastrea.core.u32_be(bytes, 60u64) ?? 0u32).to_u64(),
+        application_id: (fastrea.core.u32_be(bytes, 68u64) ?? 0u32).to_u64(),
+        sqlite_version: (fastrea.core.u32_be(bytes, 96u64) ?? 0u32).to_u64(),
+    })
+}
+
+/// A SQLite varint at `at`: `(value, next offset)`, or `None` when the bytes end first.
+pub fn sqlite_varint(bytes: [u8], at: u64) -> Option<(u64, u64)> {
+    let value: u64 = 0
+    let i: u64 = 0
+    loop (i: u64 = 0u64) {
+        if i >= 9u64 { return .None }
+        let pos: u64 = at + i
+        if pos >= bytes.len { return .None }
+        let b: u8 = bytes[pos]
+        if i == 8u64 {
+            return .Some(((value << 8u64) | b.to_u64(), pos + 1u64))
+        }
+        let next: u64 = (value << 7u64) | (b & 0x7fu8).to_u64()
+        if b < 0x80u8 { return .Some((next, pos + 1u64)) }
+        value = next
+        continue(i + 1u64)
+    }
+    .None
+}
+
+/// The length in bytes of the value with serial type `serial`.
+fn serial_length(serial: u64) -> u64 {
+    if serial == 0u64 || serial == 8u64 || serial == 9u64 { return 0u64 }
+    if serial >= 1u64 && serial <= 4u64 { return serial }
+    if serial == 5u64 { return 6u64 }
+    if serial == 6u64 || serial == 7u64 { return 8u64 }
+    if serial >= 12u64 { return (serial - 12u64) / 2u64 }
+    0u64
+}
+
+/// One value of a record as text: integers in decimal, text as-is, blobs as `blob(N)`, NULL as
+/// the empty string.
+fn record_value_text(payload: [u8], at: u64, serial: u64) -> Option<str> {
+    if serial == 0u64 { return .Some("") }
+    if serial == 8u64 { return .Some("0") }
+    if serial == 9u64 { return .Some("1") }
+    if serial >= 1u64 && serial <= 6u64 {
+        let len: u64 = serial_length(serial)
+        if at > payload.len || len > payload.len - at { return .None }
+        let n: i64 = 0
+        loop (i: u64 = 0u64) {
+            if i >= len { break }
+            n = (n << 8i64) | payload[at + i].to_u64().to_i64()
+            continue(i + 1u64)
+        }
+        return .Some("${n}")
+    }
+    if serial == 7u64 { return .Some("real") }
+    if serial >= 12u64 {
+        let len: u64 = (serial - 12u64) / 2u64
+        if at > payload.len || len > payload.len - at { return .None }
+        let raw: [u8] = payload[at..at + len]
+        if serial % 2u64 == 1u64 {
+            return .Some(std.text.from_utf8_lossy(raw))
+        }
+        return .Some("blob(${len})")
+    }
+    .None
+}
+
+/// Reads the values of one record payload, in column order.
+pub fn sqlite_record(payload: [u8]) -> Option<Vec<str>> {
+    let header_len: Option<(u64, u64)> = sqlite_varint(payload, 0u64)
+    let .Some((header_size, after_header_varint)) = header_len else { return .None }
+    if header_size > payload.len { return .None }
+    let serials: Vec<u64> = []
+    let pos: u64 = after_header_varint
+    loop (i: u64 = 0u64) {
+        if pos >= header_size { break }
+        let serial: Option<(u64, u64)> = sqlite_varint(payload, pos)
+        let .Some((value, next)) = serial else { return .None }
+        serials.push(value)
+        pos = next
+        continue(i + 1u64)
+    }
+    let values: Vec<str> = []
+    let body: u64 = header_size
+    for serial in serials {
+        let text: Option<str> = record_value_text(payload, body, serial)
+        let .Some(found) = text else { return .None }
+        values.push(found.clone())
+        body = body + serial_length(serial)
+    }
+    .Some(values)
+}
+
+/// The schema row a record describes, when it has the five `sqlite_master` columns.
+fn object_from_record(payload: [u8]) -> Option<SqliteObject> {
+    let values: Option<Vec<str>> = sqlite_record(payload)
+    let .Some(row) = values else { return .None }
+    if row.len() < 5u64 { return .None }
+    let root: u64 = std.num.parse_u64(row[3].trim()) ?? 0u64
+    let sql: str = if row[4].len() == 0u64 { "-".clone() } else { row[4].clone() }
+    .Some(SqliteObject {
+        kind: row[0].clone(),
+        name: row[1].clone(),
+        table_name: row[2].clone(),
+        root_page: root,
+        sql: sql.clone(),
+    })
+}
+
+/// Walks one b-tree page of `sqlite_master`, collecting its rows.
+fn walk_schema_page(bytes: [u8], page_no: u64, page_size: u64, mut out: Vec<SqliteObject>, depth: u64) -> bool {
+    if depth > MAX_PAGE_DEPTH { return false }
+    if out.len() > MAX_SQLITE_OBJECTS { return false }
+    if page_no == 0u64 { return false }
+    let base: u64 = (page_no - 1u64) * page_size
+    if base > bytes.len || page_size > bytes.len - base { return false }
+    let page: [u8] = bytes[base..base + page_size]
+    let header_at: u64 = if page_no == 1u64 { 100u64 } else { 0u64 }
+    if header_at + 12u64 > page.len { return false }
+    let page_type: u8 = page[header_at]
+    let cell_count: u64 = (fastrea.core.u16_be(page, header_at + 3u64) ?? 0u16).to_u64()
+    if page_type == 0x0du8 {
+        let pointer_at: u64 = header_at + 8u64
+        loop (i: u64 = 0u64) {
+            if i >= cell_count { return true }
+            let at: u64 = pointer_at + i * 2u64
+            if at + 2u64 > page.len { return false }
+            let cell_off: u64 = (fastrea.core.u16_be(page, at) ?? 0u16).to_u64()
+            if cell_off >= page.len { return false }
+            let size_field: Option<(u64, u64)> = sqlite_varint(page, cell_off)
+            let .Some((payload_size, after_size)) = size_field else { return false }
+            let rowid_field: Option<(u64, u64)> = sqlite_varint(page, after_size)
+            let .Some((_, payload_at)) = rowid_field else { return false }
+            // A payload that spills onto an overflow page is refused, not half-read.
+            let usable: u64 = page_size - 35u64
+            if payload_size > usable { return false }
+            if payload_at + payload_size > page.len { return false }
+            let payload: [u8] = page[payload_at..payload_at + payload_size]
+            let parsed: Option<SqliteObject> = object_from_record(payload)
+            let .Some(obj) = parsed else { return false }
+            out.push(obj.clone())
+            continue(i + 1u64)
+        }
+        return false
+    }
+    if page_type == 0x05u8 {
+        let pointer_at: u64 = header_at + 12u64
+        loop (i: u64 = 0u64) {
+            if i >= cell_count { break }
+            let at: u64 = pointer_at + i * 2u64
+            if at + 2u64 > page.len { return false }
+            let cell_off: u64 = (fastrea.core.u16_be(page, at) ?? 0u16).to_u64()
+            if cell_off + 4u64 > page.len { return false }
+            let child: u64 = (fastrea.core.u32_be(page, cell_off) ?? 0u32).to_u64()
+            if !walk_schema_page(bytes, child, page_size, mut out, depth + 1u64) { return false }
+            continue(i + 1u64)
+        }
+        let right_at: u64 = header_at + 8u64
+        let rightmost: u64 = (fastrea.core.u32_be(page, right_at) ?? 0u32).to_u64()
+        return walk_schema_page(bytes, rightmost, page_size, mut out, depth + 1u64)
+    }
+    false
+}
+
+/// The schema objects of the database: tables, indexes, views and triggers.
+pub fn sqlite_objects(bytes: [u8]) -> Option<Vec<SqliteObject>> {
+    let header: Option<SqliteHeader> = sqlite_header(bytes)
+    let .Some(info) = header else { return .None }
+    let out: Vec<SqliteObject> = []
+    if !walk_schema_page(bytes, 1u64, info.page_size, mut out, 0u64) { return .None }
+    .Some(out)
+}
+
+/// The column names of a `CREATE TABLE` statement, from the text between the outer parentheses.
+/// Constraint clauses (`PRIMARY KEY (...)`, `FOREIGN KEY`, `UNIQUE`, `CHECK`, `CONSTRAINT`) are
+/// skipped.
+pub fn sqlite_columns(sql: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let .Some(open) = (try std.text.find(sql, "(")).ok() else { return names }
+    let body: str = sql[open + 1u64..sql.len()]
+    let parts: Vec<str> = split_top_level(body)
+    for part in parts {
+        let trimmed: str = part.trim()
+        if trimmed.len() == 0u64 { continue }
+        if trimmed.starts_with("PRIMARY KEY") || trimmed.starts_with("FOREIGN KEY")
+            || trimmed.starts_with("UNIQUE") || trimmed.starts_with("CHECK")
+            || trimmed.starts_with("CONSTRAINT") { continue }
+        let name: str = first_word(trimmed)
+        if name.len() > 0u64 { names.push(name.clone()) }
+    }
+    names
+}
+
+/// Splits on commas that are not inside parentheses or quotes.
+fn split_top_level(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let quote: u8 = 0u8
+    let start: u64 = 0u64
+    loop (i: u64 = 0u64) {
+        if i >= text.len { break }
+        let b: u8 = text.byte(i)
+        if quote != 0u8 {
+            if b == quote { quote = 0u8 }
+            continue(i + 1u64)
+        }
+        if b == 39u8 || b == 34u8 || b == 96u8 {
+            quote = b
+            continue(i + 1u64)
+        }
+        if b == 40u8 { depth = depth + 1u64 }
+        if b == 41u8 {
+            if depth == 0u64 {
+                parts.push(text[start..i].clone())
+                return parts
+            }
+            depth = depth - 1u64
+        }
+        if b == 44u8 && depth == 0u64 {
+            parts.push(text[start..i].clone())
+            start = i + 1u64
+            continue(i + 1u64)
+        }
+        continue(i + 1u64)
+    }
+    parts.push(text[start..text.len].clone())
+    parts
+}
+
+/// The first identifier of `text`, stopping at a space, a tab or a newline.
+fn first_word(text: str) -> str {
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i >= text.len { return out }
+        let b: u8 = text.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 { return out }
+        out.push_byte(b)
+        continue(i + 1u64)
+    }
+    out
+}
+
+/// A one-page SQLite database fixture, for tests: page 1 holds a `sqlite_master` leaf page with
+/// one table row.
+pub fn sqlite_fixture() -> Vec<u8> {
+    let b64: str = "U1FMaXRlIGZvcm1hdCAzAAIAAQEAQCAgAAAABQAAAAMAAAAAAAAAAAAAAAQAAAAEAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAC5jAQ0AAAAEAKAAAaYBWAD+AKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFwEBxsdFwiBD3RyaWdnZXJ1c2Vyc19haXVzZXJzQ1JFQVRFIFRSSUdHRVIgdXNlcnNfYWkgQUZURVIgSU5TRVJUIE9OIHVzZXJzIEJFR0lOIFNFTEVDVCAxOyBFTkRYAwYVJSUIeXZpZXdhY3RpdmVfdXNlcnNhY3RpdmVfdXNlcnNDUkVBVEUgVklFVyBhY3RpdmVfdXNlcnMgQVMgU0VMRUNUIGlkLCBuYW1lIEZST00gdXNlcnNMAgYXKxcBZWluZGV4aWR4X3VzZXJzX2VtYWlsdXNlcnMDQ1JFQVRFIElOREVYIGlkeF91c2Vyc19lbWFpbCBPTiB1c2VycyhlbWFpbClYAQcXFxcBgQ90YWJsZXVzZXJzdXNlcnMCQ1JFQVRFIFRBQkxFIHVzZXJzKGlkIElOVEVHRVIgUFJJTUFSWSBLRVksIG5hbWUgVEVYVCwgZW1haWwgVEVYVCkNAAAAAQHkAAHkAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAGgEEABMzYWRhYWRhQGV4YW1wbGUuaW52YWxpZAoAAAABAekAAekAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABYDMwlhZGFAZXhhbXBsZS5pbnZhbGlk";
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?) }
+        catch { std.Malformed { .. } => .None }
+    decoded ?? []
+}
+
+test "the fixture header validates" {
+    let bytes: Vec<u8> = sqlite_fixture()
+    let header: Option<SqliteHeader> = sqlite_header(bytes.view_of())
+    assert header is .Some(_)
+    let .Some(info) = header else { return }
+    assert info.page_size == 512u64
+    assert info.text_encoding == "utf-8"
+    assert info.schema_format == 4u64
+}
+
+test "the schema walk finds the table, index, view and trigger" {
+    let bytes: Vec<u8> = sqlite_fixture()
+    let objects: Option<Vec<SqliteObject>> = sqlite_objects(bytes.view_of())
+    assert objects is .Some(_)
+    let .Some(list) = objects else { return }
+    assert list.len() == 4u64
+    let names: Vec<str> = []
+    for o in list {
+        names.push(o.name.clone())
+    }
+    assert names.contains("users")
+    assert names.contains("idx_users_email")
+    assert names.contains("active_users")
+    assert names.contains("users_ai")
+    let kinds: Vec<str> = []
+    for o in list {
+        kinds.push(o.kind.clone())
+    }
+    assert kinds.contains("table")
+    assert kinds.contains("index")
+    assert kinds.contains("view")
+    assert kinds.contains("trigger")
+}
+
+test "columns come out of the CREATE TABLE text" {
+    let sql: str = "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, email TEXT)"
+    let cols: Vec<str> = sqlite_columns(sql)
+    assert cols.len() == 3u64
+    assert cols[0] == "id"
+    assert cols[1] == "name"
+    assert cols[2] == "email"
+    let with_constraint: str = "CREATE TABLE t(a INTEGER, b TEXT, PRIMARY KEY(a), FOREIGN KEY(b) REFERENCES u(x))"
+    let cols2: Vec<str> = sqlite_columns(with_constraint)
+    assert cols2.len() == 2u64
+    assert cols2[0] == "a"
+}
+
+test "a file that is not SQLite, or is truncated, is refused" {
+    let text: Vec<u8> = std.bytes.of_str("not a database")
+    assert sqlite_header(text.view_of()) is .None
+    assert sqlite_objects(text.view_of()) is .None
+    let bytes: Vec<u8> = sqlite_fixture()
+    let cut: Vec<u8> = bytes.slice(0u64, 200u64)
+    assert sqlite_objects(cut.view_of()) is .None
+    let empty: [u8] = []
+    assert sqlite_header(empty) is .None
+}
+
+test "the varint reader follows the SQLite encoding" {
+    assert sqlite_varint([0x01u8], 0u64) is .Some((1u64, 1u64))
+    assert sqlite_varint([0x81u8, 0x00u8], 0u64) is .Some((128u64, 2u64))
+    assert sqlite_varint([0x81u8], 0u64) is .None
+}

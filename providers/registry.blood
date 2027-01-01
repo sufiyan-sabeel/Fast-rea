@@ -32,7 +32,7 @@ pub fn builtin() -> Vec<Provider> {
             name: "fastrea.native".clone(),
             version: "0.1.0".clone(),
             kinds: ["executable".clone()],
-            capabilities: ["identify".clone(), "headers".clone(), "sections".clone(), "imports".clone(), "entry-point".clone()],
+            capabilities: ["identify".clone(), "headers".clone(), "sections".clone(), "imports".clone(), "entry-point".clone(), "strings".clone(), "debug-sections".clone(), "relocations".clone()],
             platform: "any".clone(),
             available: true,
             reason: "built in: ELF64 and Mach-O 64 through binfmt, PE32/PE32+ header reader".clone(),
@@ -41,7 +41,7 @@ pub fn builtin() -> Vec<Provider> {
             name: "fastrea.source".clone(),
             version: "0.1.0".clone(),
             kinds: ["text".clone()],
-            capabilities: ["language".clone(), "line-count".clone(), "imports".clone(), "declarations".clone()],
+            capabilities: ["language".clone(), "line-count".clone(), "imports".clone(), "declarations".clone(), "functions".clone(), "types".clone()],
             platform: "any".clone(),
             available: true,
             reason: "built in: line scanner, no parser".clone(),
@@ -50,10 +50,46 @@ pub fn builtin() -> Vec<Provider> {
             name: "fastrea.android".clone(),
             version: "0.1.0".clone(),
             kinds: ["zip".clone()],
-            capabilities: ["apk-inventory".clone(), "dex-list".clone(), "native-libs".clone(), "signature-files".clone()],
+            capabilities: ["apk-inventory".clone(), "dex-list".clone(), "native-libs".clone(), "signature-files".clone(), "binary-manifest".clone(), "dex-header".clone()],
             platform: "any".clone(),
             available: true,
             reason: "built in: ZIP central-directory reader".clone(),
+        },
+        Provider {
+            name: "fastrea.database".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["database".clone()],
+            capabilities: ["sqlite-header".clone(), "sqlite-schema".clone(), "columns".clone(), "indexes".clone(), "views".clone(), "triggers".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: sqlite_master page walk".clone(),
+        },
+        Provider {
+            name: "fastrea.network".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["text".clone()],
+            capabilities: ["har-entries".clone(), "host-grouping".clone(), "status-distribution".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: HAR JSON reader".clone(),
+        },
+        Provider {
+            name: "fastrea.web".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["text".clone()],
+            capabilities: ["html-structure".clone(), "assets".clone(), "urls".clone(), "routes".clone(), "source-maps".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: HTML text scan; no network access".clone(),
+        },
+        Provider {
+            name: "fastrea.project".clone(),
+            version: "0.1.0".clone(),
+            kinds: ["directory".clone()],
+            capabilities: ["file-inventory".clone(), "languages".clone(), "manifests".clone(), "configs".clone()],
+            platform: "any".clone(),
+            available: true,
+            reason: "built in: path classification over a directory listing".clone(),
         },
         Provider {
             name: "external.disassembler".clone(),
@@ -111,8 +147,8 @@ pub fn registry_json() -> str {
 
 test "the built-in providers are available and the external one says why not" {
     let all: Vec<Provider> = builtin()
-    assert all.len() == 4u64
-    assert available().len() == 3u64
+    assert all.len() == 8u64
+    assert available().len() == 7u64
     let disassembler: Option<Provider> = find("external.disassembler")
     assert disassembler is .Some(_)
     let .Some(d) = disassembler else { return }

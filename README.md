@@ -6,7 +6,7 @@
 
 [![ci](https://github.com/sufiyan-sabeel/Fast-rea/actions/workflows/ci.yml/badge.svg?branch=fast-rea)](https://github.com/sufiyan-sabeel/Fast-rea/actions/workflows/ci.yml)
 [![license: MIT](https://img.shields.io/badge/license-MIT-3b82f6)](LICENSE)
-[![tests: 42 passing](https://img.shields.io/badge/tests-42%20passing-2ea043)](#testing)
+[![tests: 42 passing](https://img.shields.io/badge/tests-68%20passing-2ea043)](#testing)
 ![implementation: Blood 0.0.30](https://img.shields.io/badge/implementation-Blood%200.0.30-1f6feb)
 ![MCP: 2025-06-18](https://img.shields.io/badge/MCP-2025--06--18-8b5cf6)
 
@@ -37,7 +37,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 # check and test — no native build needed
 blood check .
-blood test --engine vm .          # 42 tests
+blood test --engine vm .          # 68 tests
 
 # build the binary (needs Clang 16+, Clang 18+ on AArch64)
 blood build . -o fast-rea
@@ -63,16 +63,23 @@ which provides the ELF64 and Mach-O 64 readers.
 | ELF64 headers, sections, entry point, interpreter, `DT_NEEDED` imports | `analysis/native.blood` | ✅ |
 | Mach-O 64 headers, sections, linked dylibs | `analysis/native.blood` | ✅ |
 | PE32 / PE32+ header and section table | `analysis/native.blood` | ✅ |
-| ZIP central-directory reader | `artifacts/zip.blood` | ✅ |
+| Debug sections, relocation sections, printable-string extraction | `analysis/native.blood`, `analysis/strings.blood` | ✅ |
+| ZIP central-directory reader and entry decompression | `artifacts/zip.blood` | ✅ |
 | Android package (APK) inventory — DEX, native libs, ABIs, signature files | `analysis/android.blood` | ✅ |
-| Source scan — language, lines, imports, declarations | `analysis/source.blood` | ✅ |
-| Evidence model — observed / derived / hypothesis / unsupported | `evidence/model.blood` | ✅ |
+| Binary `AndroidManifest.xml` — package, version, SDK levels, permissions, components | `analysis/axml.blood` | ✅ |
+| DEX header — format version, size, string and class counts | `analysis/android.blood` | ✅ |
+| SQLite header, tables, columns, indexes, views, triggers | `analysis/sqlite.blood` | ✅ |
+| HAR capture — requests, host grouping, status distribution | `analysis/har.blood` | ✅ |
+| HTML — title, scripts, stylesheets, URLs, routes, source maps | `analysis/html.blood` | ✅ |
+| Source scan — language, lines, imports, declarations, function and type names | `analysis/source.blood` | ✅ |
+| Project inventory — files, languages, manifests, configuration | `analysis/project.blood` | ✅ |
+| Evidence model — observed / derived / hypothesis / unsupported, source artifact, method | `evidence/model.blood` | ✅ |
 | Markdown and JSON reports | `reports/markdown.blood` | ✅ |
 | Provider registry with availability | `providers/registry.blood` | ✅ |
 | MCP server — `initialize`, `ping`, `tools/list`, `tools/call` | `mcp/server.blood` | ✅ |
-| CLI — `inspect`, `analyze`, `report`, `providers`, `doctor`, `init`, `mcp` | `cli/main.blood` | ✅ |
-| Website analysis, SQLite schema, HAR parsing, run comparison, project walk | — | ⛔ |
-| Disassembly, call graph, function bodies | — | ⛔ |
+| CLI — `inspect`, `analyze`, `report`, `project`, `providers`, `doctor`, `init`, `mcp`, `--json`, `-o FILE` | `cli/main.blood` | ✅ |
+| Run comparison (`compare_runs`) | — | ⛔ |
+| Disassembly, call graph, function bodies, DEX code | — | ⛔ |
 
 The ⛔ rows are registered tools that answer one `Unsupported` finding saying why. Nothing
 pretends to work.
@@ -101,9 +108,9 @@ let findings: Vec<fastrea.evidence.Finding> =
 | Directory | Namespace | Role |
 | --- | --- | --- |
 | `core/` | `fastrea.core` | bounds-checked reads, hex, JSON writing |
-| `evidence/` | `fastrea.evidence` | `Finding`, `Certainty` |
-| `artifacts/` | `fastrea.artifacts` | identification, ZIP central directory |
-| `analysis/` | `fastrea.analysis` | native, android, source, tool dispatcher |
+| `evidence/` | `fastrea.evidence` | `Finding`, `Certainty`, source and method |
+| `artifacts/` | `fastrea.artifacts` | identification, ZIP central directory and entries |
+| `analysis/` | `fastrea.analysis` | native, android, axml, sqlite, har, html, source, strings, project, tool dispatcher |
 | `reports/` | `fastrea.reports` | Markdown and JSON rendering |
 | `providers/` | `fastrea.providers` | provider declarations |
 | `mcp/` | `fastrea.mcp` | MCP protocol handling (pure) |
@@ -152,15 +159,15 @@ only write in the program is `init`, which creates `.fast-rea/project.json`. Det
 
 ```sh
 blood check .                # type and ownership check of the whole package
-blood test --engine vm .     # 42 tests, no native build needed
-blood test .                 # the same 42 tests on the native engine (needs Clang)
+blood test --engine vm .     # 68 tests, no native build needed
+blood test .                 # the same 68 tests on the native engine (needs Clang)
 ```
 
 Fixtures are synthetic and built in code — a 64-byte ELF64 header, a stored ZIP archive,
 short source strings. No real binary is checked in.
 
 The binary was built and run on Debian 12 x86-64 with the Blood 0.0.30 toolchain and
-Clang 18.1.8: `blood build . -o fast-rea` → a 375 KB binary, `blood test .` → 42 passed,
+Clang 18.1.8: `blood build . -o fast-rea` → a 375 KB binary, `blood test .` → 68 passed,
 and the CLI, `providers`, `doctor`, `inspect` and `mcp` verbs were run by hand.
 
 ## License

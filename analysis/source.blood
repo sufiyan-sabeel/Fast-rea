@@ -17,6 +17,10 @@ pub struct SourceSummary {
     pub imports: Vec<str>
     /// The top-level declaration lines, trimmed, in file order.
     pub exports: Vec<str>
+    /// Names declared by a function declaration line (`fn`, `def`, `function`).
+    pub functions: Vec<str>
+    /// Names declared by a type declaration line (`class`, `struct`, `enum`, `interface`, `trait`).
+    pub types: Vec<str>
 }
 
 /// The language name for a file path, from its extension.
@@ -59,11 +63,65 @@ fn is_declaration_line(line: str) -> bool {
 /// The longest import or declaration line kept for one file.
 priv const MAX_LINE_CHARS: u64 = 200
 
+/// Whether `b` is an identifier character: a letter, a digit or `_`.
+fn is_ident_char(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8 || b >= 65u8 && b <= 90u8 || b >= 97u8 && b <= 122u8 || b == 95u8
+}
+
+/// The identifier that follows `keyword` at the start of `line`, or `""` when the line does not
+/// start with `keyword` or nothing follows it.
+fn name_after(line: str, keyword: str) -> str {
+    if !line.starts_with(keyword) { return "" }
+    let at: u64 = keyword.len()
+    loop (i: u64 = 0u64) {
+        if at >= line.len { return "" }
+        let b: u8 = line.byte(at)
+        if b == 32u8 || b == 9u8 { return "" }
+        if is_ident_char(b) {
+            let out: str = ""
+            loop (j: u64 = 0u64) {
+                let pos: u64 = at + j
+                if pos >= line.len { return out }
+                let c: u8 = line.byte(pos)
+                if !is_ident_char(c) { return out }
+                out.push_byte(c)
+                continue(j + 1u64)
+            }
+            return out
+        }
+        return ""
+    }
+    ""
+}
+
+/// The name a declaration line declares: the first identifier after its keyword, skipping an
+/// `async` prefix and `pub`/`export` modifiers.
+fn declared_name(line: str) -> (str, str) {
+    let text: str = line.clone()
+    if text.starts_with("export ") { text = text[7u64..text.len()].clone() }
+    if text.starts_with("pub ") { text = text[4u64..text.len()].clone() }
+    if text.starts_with("async ") { text = text[6u64..text.len()].clone() }
+    if text.starts_with("default ") { text = text[8u64..text.len()].clone() }
+    let function_keywords: Vec<str> = ["fn ".clone(), "def ".clone(), "function ".clone(), "func ".clone()]
+    for keyword in function_keywords {
+        let name: str = name_after(text, keyword)
+        if name.len() > 0u64 { return ("function".clone(), name.clone()) }
+    }
+    let type_keywords: Vec<str> = ["class ".clone(), "struct ".clone(), "enum ".clone(), "interface ".clone(), "trait ".clone()]
+    for keyword in type_keywords {
+        let name: str = name_after(text, keyword)
+        if name.len() > 0u64 { return ("type".clone(), name.clone()) }
+    }
+    ("", "".clone())
+}
+
 /// Scans the text of a source file. `path` is used only for the language guess.
 pub fn summarize_source(path: str, text: str) -> SourceSummary {
     let lines_list: Vec<str> = text.lines()
     let imports: Vec<str> = []
     let exports: Vec<str> = []
+    let functions: Vec<str> = []
+    let types: Vec<str> = []
     let count: u64 = 0
     for raw in lines_list {
         let line: str = raw.trim()
@@ -71,13 +129,20 @@ pub fn summarize_source(path: str, text: str) -> SourceSummary {
         count += 1u64
         let clipped: str = if line.len() > MAX_LINE_CHARS { line[0u64..MAX_LINE_CHARS].clone() } else { line.clone() }
         if is_import_line(line) { imports.push(clipped.clone()) }
-        if is_declaration_line(line) { exports.push(clipped.clone()) }
+        if is_declaration_line(line) {
+            exports.push(clipped.clone())
+            let (kind, name) = declared_name(line)
+            if kind == "function" && name.len() > 0u64 { functions.push(name.clone()) }
+            if kind == "type" && name.len() > 0u64 { types.push(name.clone()) }
+        }
     }
     SourceSummary {
         language: language_for_path(path).clone(),
         lines: count,
         imports: imports.clone(),
         exports: exports.clone(),
+        functions: functions.clone(),
+        types: types.clone(),
     }
 }
 

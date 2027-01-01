@@ -1,0 +1,286 @@
+/// Android binary XML (`AndroidManifest.xml` inside an APK) reader.
+///
+/// Reads the string pool and the start-element chunks, which is enough to recover the package
+/// name, the version, the SDK levels, the permissions and the component names. The reader never
+/// follows a reference into the resource table and refuses any chunk whose size runs past the
+/// buffer.
+namespace fastrea.analysis
+
+/// One component declared in the manifest.
+@derive(Eq, Show)
+pub struct AxmlComponent {
+    /// `activity`, `activity-alias`, `service`, `receiver` or `provider`.
+    pub kind: str
+    /// The `android:name` value.
+    pub name: str
+}
+
+/// What the manifest reader recovered.
+@derive(Eq, Show)
+pub struct AxmlManifest {
+    /// `package` attribute of `<manifest>`.
+    pub package: str
+    /// `android:versionName`, or `-`.
+    pub version_name: str
+    /// `android:versionCode`, or 0.
+    pub version_code: u64
+    /// `android:minSdkVersion`, or 0.
+    pub min_sdk: u64
+    /// `android:targetSdkVersion`, or 0.
+    pub target_sdk: u64
+    /// `android:name` of every `<uses-permission>`.
+    pub permissions: Vec<str>
+    /// Declared components, in document order.
+    pub components: Vec<AxmlComponent>
+    /// Number of start-element chunks read.
+    pub elements: u64
+}
+
+/// The most string-pool entries one manifest may have.
+priv const AXML_MAX_STRINGS: u64 = 100_000
+/// The most permissions or components one manifest summary keeps.
+priv const AXML_MAX_ITEMS: u64 = 10_000
+
+priv const CHUNK_STRING_POOL: u16 = 0x0001
+priv const CHUNK_START_ELEMENT: u16 = 0x0102
+priv const NO_INDEX: u32 = 0xFFFF_FFFFu32
+priv const TYPE_STRING: u8 = 0x03
+priv const TYPE_INT_DEC: u8 = 0x10
+priv const TYPE_INT_HEX: u8 = 0x11
+priv const TYPE_INT_BOOLEAN: u8 = 0x12
+
+/// Reads one length-prefixed UTF-8 string at `at`, returning `(text, next offset)`.
+fn read_utf8_pool_string(bytes: [u8], at: u64) -> Option<(str, u64)> {
+    if at >= bytes.len { return .None }
+    let first: u8 = bytes[at]
+    let pos: u64 = at + 1u64
+    let len: u64 = first.to_u64()
+    if first & 0x80u8 != 0u8 {
+        if pos >= bytes.len { return .None }
+        let second: u8 = bytes[pos]
+        pos = pos + 1u64
+        len = ((first & 0x7fu8).to_u64() << 8u64) | second.to_u64()
+    }
+    let text_bytes: Option<[u8]> = fastrea.core.span(bytes, pos, len)
+    let .Some(raw) = text_bytes else { return .None }
+    .Some((std.text.from_utf8_lossy(raw), pos + len + 1u64))
+}
+
+/// Reads one length-prefixed UTF-16LE string at `at`, returning `(text, next offset)`.
+fn read_utf16_pool_string(bytes: [u8], at: u64) -> Option<(str, u64)> {
+    if at + 2u64 > bytes.len { return .None }
+    let first: u16 = (fastrea.core.u16_le(bytes, at) ?? 0u16)
+    let pos: u64 = at + 2u64
+    let len: u64 = first.to_u64()
+    if first & 0x8000u16 != 0u16 {
+        if pos + 2u64 > bytes.len { return .None }
+        let second: u16 = (fastrea.core.u16_le(bytes, pos) ?? 0u16)
+        pos = pos + 2u64
+        len = ((first & 0x7fffu16).to_u64() << 16u64) | second.to_u64()
+    }
+    if len > 100_000u64 { return .None }
+    let byte_len: u64 = len * 2u64
+    let span: Option<[u8]> = fastrea.core.span(bytes, pos, byte_len)
+    let .Some(raw) = span else { return .None }
+    let out: str = ""
+    loop (i: u64 = 0u64) {
+        if i + 1u64 >= raw.len { break }
+        let unit: u32 = (raw[i].to_u64() | (raw[i + 1u64].to_u64() << 8u64)).to_u32()
+        if unit == 0u32 { break }
+        if unit < 128u32 { out.push_byte(unit.to_u8()) } else { out.push(std.text.from_scalar(unit)) }
+        continue(i + 2u64)
+    }
+    .Some((out.clone(), pos + byte_len + 2u64))
+}
+
+/// Reads the string pool chunk that starts at `chunk_at`.
+fn read_string_pool(bytes: [u8], chunk_at: u64) -> Option<Vec<str>> {
+    let chunk_size: Option<u32> = fastrea.core.u32_le(bytes, chunk_at + 4u64)
+    let .Some(size) = chunk_size else { return .None }
+    let header_size: Option<u16> = fastrea.core.u16_le(bytes, chunk_at + 2u64)
+    let count: Option<u32> = fastrea.core.u32_le(bytes, chunk_at + 8u64)
+    let flags: Option<u32> = fastrea.core.u32_le(bytes, chunk_at + 16u64)
+    let strings_start: Option<u32> = fastrea.core.u32_le(bytes, chunk_at + 20u64)
+    let (.Some(header), .Some(string_count), .Some(pool_flags), .Some(start)) =
+        (header_size, count, flags, strings_start) else { return .None }
+    if string_count.to_u64() > AXML_MAX_STRINGS { return .None }
+    let end: Option<u64> = fastrea.core.checked_add(chunk_at, size.to_u64())
+    let .Some(chunk_end) = end else { return .None }
+    if chunk_end > bytes.len { return .None }
+    let utf8: bool = pool_flags & 0x100u32 != 0u32
+    let out: Vec<str> = []
+    let offsets_at: u64 = chunk_at + header.to_u64()
+    let strings_at: u64 = chunk_at + start.to_u64()
+    loop (i: u64 = 0u64) {
+        if i >= string_count.to_u64() { return .Some(out) }
+        let slot: u64 = offsets_at + i * 4u64
+        let offset: Option<u32> = fastrea.core.u32_le(bytes, slot)
+        let .Some(rel) = offset else { return .None }
+        let at: u64 = strings_at + rel.to_u64()
+        let parsed: Option<(str, u64)> = if utf8 { read_utf8_pool_string(bytes, at) } else { read_utf16_pool_string(bytes, at) }
+        let .Some((text, _)) = parsed else { return .None }
+        out.push(text.clone())
+        continue(i + 1u64)
+    }
+    .Some(out)
+}
+
+/// The string at index `idx` of `pool`, or `""` when the index is outside it or the marker.
+fn pool_string(pool: Vec<str>, idx: u32) -> str {
+    if idx == NO_INDEX { return "".clone() }
+    let at: u64 = idx.to_u64()
+    if at >= pool.len() { return "".clone() }
+    pool[at].clone()
+}
+
+/// A typed attribute value as text: string, integer or boolean.
+fn typed_value(bytes: [u8], at: u64, pool: Vec<str>) -> str {
+    let data_type: Option<u8> = fastrea.core.span(bytes, at + 3u64, 1u64).map { move b => b[0u64] }
+    let data: Option<u32> = fastrea.core.u32_le(bytes, at + 4u64)
+    let (.Some(kind), .Some(value)) = (data_type, data) else { return "".clone() }
+    if kind == TYPE_STRING { return pool_string(pool, value) }
+    if kind == TYPE_INT_DEC || kind == TYPE_INT_HEX { return "${value}" }
+    if kind == TYPE_INT_BOOLEAN { return if value != 0u32 { "true".clone() } else { "false".clone() } }
+    "${value}"
+}
+
+/// The text of an attribute: the raw string when present, otherwise the typed value.
+fn attribute_text(bytes: [u8], at: u64, pool: Vec<str>) -> str {
+    let raw: Option<u32> = fastrea.core.u32_le(bytes, at + 8u64)
+    let .Some(raw_index) = raw else { return "".clone() }
+    if raw_index != NO_INDEX { return pool_string(pool, raw_index) }
+    typed_value(bytes, at + 12u64, pool)
+}
+
+/// Parses an `AndroidManifest.xml` in Android binary XML form.
+pub fn parse_manifest(bytes: [u8]) -> Option<AxmlManifest> {
+    if bytes.len < 8u64 { return .None }
+    let root_type: Option<u16> = fastrea.core.u16_le(bytes, 0u64)
+    let .Some(kind) = root_type else { return .None }
+    if kind != 0x0003u16 { return .None }
+    let root_size: Option<u32> = fastrea.core.u32_le(bytes, 4u64)
+    let .Some(total) = root_size else { return .None }
+    let limit: u64 = std.num.min(total.to_u64(), bytes.len)
+
+    let pool: Vec<str> = []
+    let have_pool: bool = false
+    let permissions: Vec<str> = []
+    let components: Vec<AxmlComponent> = []
+    let package: str = ""
+    let version_name: str = "-".clone()
+    let version_code: u64 = 0u64
+    let min_sdk: u64 = 0u64
+    let target_sdk: u64 = 0u64
+    let elements: u64 = 0u64
+
+    let pos: u64 = 8u64
+    loop (i: u64 = 0u64) {
+        if pos + 8u64 > limit { break }
+        let chunk_type: Option<u16> = fastrea.core.u16_le(bytes, pos)
+        let chunk_header: Option<u16> = fastrea.core.u16_le(bytes, pos + 2u64)
+        let chunk_size: Option<u32> = fastrea.core.u32_le(bytes, pos + 4u64)
+        let (.Some(ctype), .Some(cheader), .Some(csize)) = (chunk_type, chunk_header, chunk_size) else { break }
+        if csize.to_u64() < 8u64 { break }
+        let next: Option<u64> = fastrea.core.checked_add(pos, csize.to_u64())
+        let .Some(next_pos) = next else { break }
+        if ctype == CHUNK_STRING_POOL && !have_pool {
+            let parsed: Option<Vec<str>> = read_string_pool(bytes, pos)
+            if parsed is .Some(list) { pool = list; have_pool = true }
+        } else if ctype == CHUNK_START_ELEMENT && have_pool {
+            elements = elements + 1u64
+            let name_index: Option<u32> = fastrea.core.u32_le(bytes, pos + 20u64)
+            let attr_start: Option<u16> = fastrea.core.u16_le(bytes, pos + 24u64)
+            let attr_size: Option<u16> = fastrea.core.u16_le(bytes, pos + 26u64)
+            let attr_count: Option<u16> = fastrea.core.u16_le(bytes, pos + 28u64)
+            let (.Some(ni), .Some(as_start), .Some(as_size), .Some(ac)) = (name_index, attr_start, attr_size, attr_count) else { break }
+            let element: str = pool_string(pool, ni)
+            let attr_base: u64 = pos + 16u64 + as_start.to_u64()
+            let stride: u64 = if as_size == 0u16 { 20u64 } else { as_size.to_u64() }
+            let attr_name: str = ""
+            let attr_value: str = ""
+            loop (a: u64 = 0u64) {
+                if a >= ac.to_u64() { break }
+                let at: u64 = attr_base + a * stride
+                if at + 20u64 > next_pos { break }
+                let an_index: Option<u32> = fastrea.core.u32_le(bytes, at + 4u64)
+                let .Some(an) = an_index else { break }
+                let name: str = pool_string(pool, an)
+                let value: str = attribute_text(bytes, at, pool)
+                if element == "manifest" {
+                    if name == "package" { package = value.clone() }
+                    if name == "versionName" { version_name = value.clone() }
+                    if name == "versionCode" { version_code = std.num.parse_u64(value.trim()) ?? version_code }
+                } else if element == "uses-sdk" {
+                    if name == "minSdkVersion" { min_sdk = std.num.parse_u64(value.trim()) ?? min_sdk }
+                    if name == "targetSdkVersion" { target_sdk = std.num.parse_u64(value.trim()) ?? target_sdk }
+                } else if element == "uses-permission" && name == "name" {
+                    if permissions.len() < AXML_MAX_ITEMS { permissions.push(value.clone()) }
+                } else if name == "name" && (element == "activity" || element == "activity-alias"
+                    || element == "service" || element == "receiver" || element == "provider") {
+                    if components.len() < AXML_MAX_ITEMS {
+                        components.push(AxmlComponent { kind: element.clone(), name: value.clone() })
+                    }
+                }
+                continue(a + 1u64)
+            }
+        }
+        pos = next_pos
+        continue(i + 1u64)
+    }
+    if !have_pool { return .None }
+    .Some(AxmlManifest {
+        package: package.clone(),
+        version_name: version_name.clone(),
+        version_code: version_code,
+        min_sdk: min_sdk,
+        target_sdk: target_sdk,
+        permissions: permissions.clone(),
+        components: components.clone(),
+        elements: elements,
+    })
+}
+
+test "refuses input that is not binary XML" {
+    let junk: Vec<u8> = std.bytes.of_str("not xml at all")
+    assert parse_manifest(junk.view_of()) is .None
+    let empty: [u8] = []
+    assert parse_manifest(empty) is .None
+    let truncated: Vec<u8> = [0x03u8, 0x00u8, 0x08u8, 0x00u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8]
+    assert parse_manifest(truncated) is .None
+}
+
+/// A small binary manifest fixture, built for the tests: `<manifest package="com.example.demo"
+/// versionName="1.0" versionCode="7">` with `<uses-sdk>`, two `<uses-permission>` and two
+/// components.
+pub fn axml_fixture() -> Vec<u8> {
+    let b64: str = "AwAIAPIDAAABABwAXgIAABQAAAAAAAAAAAAAAGwAAAAAAAAAAAAAABQAAAAmAAAASgAAAGQAAABuAAAAiAAAAI4AAACiAAAAwAAAAMgAAADsAAAA9AAAABYBAAAiAQAAXAEAAJIBAACmAQAAxAEAANYBAAAIAG0AYQBuAGkAZgBlAHMAdAAAAAcAcABhAGMAawBhAGcAZQAAABAAYwBvAG0ALgBlAHgAYQBtAHAAbABlAC4AZABlAG0AbwAAAAsAdgBlAHIAcwBpAG8AbgBOAGEAbQBlAAAAAwAxAC4AMAAAAAsAdgBlAHIAcwBpAG8AbgBDAG8AZABlAAAAAQA3AAAACAB1AHMAZQBzAC0AcwBkAGsAAAANAG0AaQBuAFMAZABrAFYAZQByAHMAaQBvAG4AAAACADIAMQAAABAAdABhAHIAZwBlAHQAUwBkAGsAVgBlAHIAcwBpAG8AbgAAAAIAMwAzAAAADwB1AHMAZQBzAC0AcABlAHIAbQBpAHMAcwBpAG8AbgAAAAQAbgBhAG0AZQAAABsAYQBuAGQAcgBvAGkAZAAuAHAAZQByAG0AaQBzAHMAaQBvAG4ALgBJAE4AVABFAFIATgBFAFQAAAAZAGEAbgBkAHIAbwBpAGQALgBwAGUAcgBtAGkAcwBzAGkAbwBuAC4AQwBBAE0ARQBSAEEAAAAIAGEAYwB0AGkAdgBpAHQAeQAAAA0ALgBNAGEAaQBuAEEAYwB0AGkAdgBpAHQAeQAAAAcAcwBlAHIAdgBpAGMAZQAAAAwALgBTAHkAbgBjAFMAZQByAHYAaQBjAGUAAAACARAAYAAAAAEAAAD//////////wAAAAAUABQAAwAAAAAAAAD/////AQAAAAIAAAAIAAADAgAAAP////8DAAAABAAAAAgAAAMEAAAA/////wUAAAAGAAAACAAAAwYAAAACARAATAAAAAEAAAD//////////wcAAAAUABQAAgAAAAAAAAD/////CAAAAAkAAAAIAAADCQAAAP////8KAAAACwAAAAgAAAMLAAAAAgEQADgAAAABAAAA//////////8MAAAAFAAUAAEAAAAAAAAA/////w0AAAAOAAAACAAAAw4AAAACARAAOAAAAAEAAAD//////////wwAAAAUABQAAQAAAAAAAAD/////DQAAAA8AAAAIAAADDwAAAAIBEAA4AAAAAQAAAP//////////EAAAABQAFAABAAAAAAAAAP////8NAAAAEQAAAAgAAAMRAAAAAgEQADgAAAABAAAA//////////8SAAAAFAAUAAEAAAAAAAAA/////w0AAAATAAAACAAAAxMAAAA="
+    let decoded: Option<Vec<u8>> = try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)?) }
+        catch { std.Malformed { .. } => .None }
+    decoded ?? []
+}
+
+test "reads the package, version and SDK levels out of a binary manifest" {
+    let bytes: Vec<u8> = axml_fixture()
+    let manifest: Option<AxmlManifest> = parse_manifest(bytes.view_of())
+    assert manifest is .Some(_)
+    let .Some(m) = manifest else { return }
+    assert m.package == "com.example.demo"
+    assert m.version_name == "1.0"
+    assert m.version_code == 7u64
+    assert m.min_sdk == 21u64
+    assert m.target_sdk == 33u64
+    assert m.elements == 6u64
+}
+
+test "reads permissions and component names" {
+    let bytes: Vec<u8> = axml_fixture()
+    let .Some(m) = parse_manifest(bytes.view_of()) else { assert false; return }
+    assert m.permissions.len() == 2u64
+    assert m.permissions[0] == "android.permission.INTERNET"
+    assert m.permissions[1] == "android.permission.CAMERA"
+    assert m.components.len() == 2u64
+    assert m.components[0].kind == "activity"
+    assert m.components[0].name == ".MainActivity"
+    assert m.components[1].kind == "service"
+    assert m.components[1].name == ".SyncService"
+}

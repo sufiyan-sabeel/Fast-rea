@@ -1,16 +1,17 @@
 /// The Fast-rea analysis engine: one entry point that turns a tool name and an artifact into
 /// findings.
 ///
-/// Every answer is a list of [[fastrea.evidence.Finding]]. A question this build cannot answer
-/// comes back as an `Unsupported` finding that names the reason; it is never dropped and never
-/// answered with a guess.
+/// Every answer is a list of [[fastrea.evidence.Finding]], each stamped with the artifact it is
+/// about and the method that produced it. A question this build cannot answer comes back as an
+/// `Unsupported` finding that names the reason; it is never dropped and never answered with a
+/// guess.
 namespace fastrea.analysis
 
 /// The analysis tools this build knows by name.
 pub fn tool_names() -> Vec<str> {
-    ["inspect_artifact", "analyze_source", "analyze_android", "generate_report",
-     "analyze_website", "inspect_database", "analyze_network_capture", "compare_runs",
-     "inspect_project"]
+    ["inspect_artifact", "analyze_source", "analyze_android", "inspect_database",
+     "analyze_network_capture", "analyze_website", "inspect_project", "generate_report",
+     "compare_runs"]
 }
 
 /// Whether `tool` is one of [[tool_names]].
@@ -21,7 +22,20 @@ pub fn is_known_tool(tool: str) -> bool {
     false
 }
 
-/// Native artifact analysis: format, architecture, entry point, sections and imports.
+/// The analysis method recorded on every finding a tool produces.
+pub fn method_for(tool: str) -> str {
+    if tool == "inspect_artifact" { return "header-and-table-read".clone() }
+    if tool == "analyze_source" { return "source-line-scan".clone() }
+    if tool == "analyze_android" { return "zip-and-axml-read".clone() }
+    if tool == "inspect_database" { return "sqlite-page-walk".clone() }
+    if tool == "analyze_network_capture" { return "har-json-read".clone() }
+    if tool == "analyze_website" { return "html-scan".clone() }
+    if tool == "inspect_project" { return "path-classification".clone() }
+    "none".clone()
+}
+
+/// Native artifact analysis: format, architecture, entry point, sections, imports, strings,
+/// debug sections and relocation tables.
 pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
     let findings: Vec<fastrea.evidence.Finding> = []
     let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
@@ -59,6 +73,29 @@ pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding>
                 "ELF DT_NEEDED / Mach-O LC_LOAD_DYLIB entries",
             ))
         }
+        let debug_sections: u64 = 0
+        let relocation_sections: u64 = 0
+        for section in s.sections {
+            if section.name.starts_with(".debug") || section.name.starts_with("__DWARF") { debug_sections = debug_sections + 1u64 }
+            if section.name.starts_with(".rela") || section.name.starts_with(".rel") { relocation_sections = relocation_sections + 1u64 }
+        }
+        if debug_sections > 0u64 {
+            findings.push(fastrea.evidence.observed(
+                "${debug_sections} debug sections present",
+                "sections named .debug* or __DWARF* in the section table",
+            ))
+        } else {
+            findings.push(fastrea.evidence.observed(
+                "no debug sections",
+                "no .debug* or __DWARF* section in the section table",
+            ))
+        }
+        if relocation_sections > 0u64 {
+            findings.push(fastrea.evidence.observed(
+                "${relocation_sections} relocation sections",
+                "sections named .rela* or .rel* in the section table",
+            ))
+        }
         findings.push(fastrea.evidence.unsupported(
             "call graph and function bodies",
             "no disassembler provider is configured; this build reads headers and tables only",
@@ -78,6 +115,11 @@ pub fn inspect_artifact(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding>
             }
         }
     }
+    let strings: StringScan = scan_strings(bytes, 6u64, 0u64)
+    findings.push(fastrea.evidence.observed(
+        "${strings.count} printable strings of 6+ bytes, longest ${strings.longest}",
+        "byte scan for printable ASCII runs",
+    ))
     findings
 }
 
@@ -102,6 +144,10 @@ pub fn analyze_source(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
         "${summary.exports.len()} top-level declarations",
         "lines starting with a declaration keyword",
     ))
+    findings.push(fastrea.evidence.observed(
+        "${summary.functions.len()} function declarations and ${summary.types.len()} type declarations",
+        "declaration lines naming a function (fn, def, function) or a type (class, struct, enum, interface, trait)",
+    ))
     findings.push(fastrea.evidence.unsupported(
         "call graph and resolved dependencies",
         "the scan reads lines; resolving imports needs a parser for ${summary.language}",
@@ -109,7 +155,7 @@ pub fn analyze_source(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
     findings
 }
 
-/// Android package inventory: what the APK archive lists.
+/// Android package analysis: archive inventory, binary manifest and DEX header.
 pub fn analyze_android(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
     let findings: Vec<fastrea.evidence.Finding> = []
     let inventory: Option<ApkInventory> = apk_inventory(bytes)
@@ -140,44 +186,250 @@ pub fn analyze_android(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> 
         "${inv.signature_files.len()} signature files",
         "META-INF/*.RSA|DSA|EC|SF entries",
     ))
+    let manifest: Option<AxmlManifest> = apk_manifest(bytes)
+    if manifest is .Some(m) {
+        findings.push(fastrea.evidence.observed(
+            "package is ${m.package}, version ${m.version_name} (${m.version_code})",
+            "package, versionName and versionCode attributes of the binary manifest",
+        ))
+        findings.push(fastrea.evidence.observed(
+            "minSdk ${m.min_sdk}, targetSdk ${m.target_sdk}",
+            "uses-sdk element of the binary manifest",
+        ))
+        findings.push(fastrea.evidence.observed(
+            "${m.permissions.len()} permissions requested",
+            "uses-permission name attributes in the binary manifest",
+        ))
+        findings.push(fastrea.evidence.observed(
+            "${m.components.len()} components declared",
+            "activity, activity-alias, service, receiver and provider name attributes",
+        ))
+    } else if inv.has_manifest {
+        findings.push(fastrea.evidence.unsupported(
+            "manifest contents",
+            "AndroidManifest.xml could not be decoded: not binary XML, or an entry this reader refuses",
+        ))
+    }
+    let dex: Option<DexInfo> = apk_first_dex(bytes)
+    if dex is .Some(d) {
+        findings.push(fastrea.evidence.observed(
+            "first DEX is format ${d.version}, ${d.file_size} bytes, ${d.string_count} strings, ${d.class_count} classes",
+            "DEX header of the first classes*.dex entry",
+        ))
+    }
     findings.push(fastrea.evidence.unsupported(
-        "manifest contents, DEX code and signature verification",
-        "the binary manifest is not decoded and no signature verifier is built in",
+        "DEX code and signature verification",
+        "no DEX disassembler and no signature verifier are built in",
     ))
+    findings
+}
+
+/// SQLite database analysis: header validation and schema discovery.
+pub fn inspect_database(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let header: Option<SqliteHeader> = sqlite_header(bytes)
+    let .Some(info) = header else {
+        findings.push(fastrea.evidence.unsupported(
+            "SQLite schema",
+            "$path does not carry a valid SQLite 3 header",
+        ))
+        return findings
+    }
+    findings.push(fastrea.evidence.observed(
+        "SQLite 3 database, page size ${info.page_size}, ${info.page_count} pages",
+        "100-byte database header",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "text encoding ${info.text_encoding}, schema format ${info.schema_format}, user_version ${info.user_version}",
+        "header fields at offsets 56, 44 and 60",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "written by SQLite ${info.sqlite_version}",
+        "header field at offset 96",
+    ))
+    let objects: Option<Vec<SqliteObject>> = sqlite_objects(bytes)
+    if objects is .Some(list) {
+        let tables: u64 = 0
+        let indexes: u64 = 0
+        let views: u64 = 0
+        let triggers: u64 = 0
+        for o in list {
+            if o.kind == "table" { tables = tables + 1u64 }
+            if o.kind == "index" { indexes = indexes + 1u64 }
+            if o.kind == "view" { views = views + 1u64 }
+            if o.kind == "trigger" { triggers = triggers + 1u64 }
+        }
+        findings.push(fastrea.evidence.observed(
+            "${tables} tables, ${indexes} indexes, ${views} views, ${triggers} triggers",
+            "sqlite_master b-tree walk starting at page 1",
+        ))
+        for o in list {
+            if o.kind == "table" && o.sql != "-" {
+                let cols: Vec<str> = sqlite_columns(o.sql)
+                let names: str = std.text.join(cols, ", ")
+                findings.push(fastrea.evidence.derived(
+                    "table ${o.name} has ${cols.len()} columns: $names",
+                    "column names read from the CREATE TABLE text stored in sqlite_master",
+                ))
+            }
+        }
+    } else {
+        findings.push(fastrea.evidence.unsupported(
+            "schema rows",
+            "the sqlite_master b-tree could not be walked (overflow page, damaged page or unsupported layout)",
+        ))
+    }
+    findings
+}
+
+/// Network capture analysis: a HAR document summarised by host, endpoint and status.
+pub fn analyze_network_capture(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let summary: Option<HarSummary> = summarize_har(text)
+    let .Some(s) = summary else {
+        findings.push(fastrea.evidence.unsupported(
+            "HAR summary",
+            "$path is not a HAR document (no log.entries array)",
+        ))
+        return findings
+    }
+    findings.push(fastrea.evidence.observed(
+        "${s.entries} captured requests",
+        "log.entries array of the HAR document",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${s.hosts.len()} hosts contacted",
+        "hosts of the request URLs, most requests first",
+    ))
+    for h in s.hosts {
+        findings.push(fastrea.evidence.observed(
+            "host ${h.host}: ${h.requests} requests",
+            "grouped by host of the request URL",
+        ))
+    }
+    for st in s.statuses {
+        findings.push(fastrea.evidence.observed(
+            "status ${st.code}: ${st.count} responses",
+            "response.status of the captured entries",
+        ))
+    }
+    findings
+}
+
+/// Website analysis: one HTML document scanned for structure, assets, links and source maps.
+pub fn analyze_website(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let summary: HtmlSummary = summarize_html(text)
+    findings.push(fastrea.evidence.observed(
+        "title is ${summary.title}",
+        "title element of the document",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${summary.scripts.len()} external scripts, ${summary.inline_scripts} inline scripts, ${summary.stylesheets.len()} stylesheets",
+        "script and link elements of the document",
+    ))
+    findings.push(fastrea.evidence.observed(
+        "${summary.urls.len()} URLs referenced, ${summary.routes.len()} root-relative routes",
+        "href and src attribute values",
+    ))
+    for r in summary.routes {
+        findings.push(fastrea.evidence.derived(
+            "route ${r}",
+            "root-relative href or src value in the document",
+        ))
+    }
+    for m in summary.source_maps {
+        findings.push(fastrea.evidence.observed(
+            "source map ${m}",
+            "sourceMappingURL comment in the document or an inline script",
+        ))
+    }
+    findings.push(fastrea.evidence.unsupported(
+        "the site behind the document",
+        "no network provider is configured; only the bytes given were read",
+    ))
+    findings
+}
+
+/// Project analysis: the inventory of a file list (one relative path per line in `bytes`).
+pub fn inspect_project(path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let findings: Vec<fastrea.evidence.Finding> = []
+    let text: str = std.text.from_utf8_lossy(bytes)
+    let paths: Vec<str> = text.lines()
+    let summary: ProjectSummary = summarize_project(paths)
+    findings.push(fastrea.evidence.observed(
+        "${summary.files} files under $path",
+        "directory walk; .git/, node_modules/, target/, dist/, build/ and .venv/ are skipped",
+    ))
+    for (language, n) in summary.languages {
+        findings.push(fastrea.evidence.observed(
+            "${language}: ${n} files",
+            "file extension",
+        ))
+    }
+    for m in summary.manifests {
+        findings.push(fastrea.evidence.observed(
+            "dependency manifest ${m}",
+            "file name match against the known manifest list",
+        ))
+    }
+    for c in summary.configs {
+        findings.push(fastrea.evidence.observed(
+            "configuration ${c}",
+            "file name match against the known config list",
+        ))
+    }
     findings
 }
 
 /// A tool this build cannot answer, as one `Unsupported` finding that says why.
 pub fn unsupported_tool(tool: str, path: str) -> Vec<fastrea.evidence.Finding> {
-    let reason: str = if tool == "analyze_website" {
-        "fetching a site needs a network provider, which this build does not include"
-    } else if tool == "inspect_database" {
-        "the SQLite page reader is not implemented in this build"
-    } else if tool == "analyze_network_capture" {
-        "HAR parsing is not implemented in this build"
-    } else if tool == "compare_runs" {
+    let reason: str = if tool == "compare_runs" {
         "run comparison needs two recorded runs, which this build does not store yet"
-    } else if tool == "inspect_project" {
-        "project inventory needs a directory walk, which this build does not include"
     } else {
         "no provider is registered for this tool"
     }
     [fastrea.evidence.unsupported("$tool cannot run", "$reason (input: $path)")]
 }
 
-/// Runs the analysis named `tool` over one artifact and answers its findings.
+/// The concrete analysis a tool name means for these bytes: `generate_report` picks the
+/// analysis that fits the artifact, every other tool is itself.
+pub fn resolve_tool(tool: str, bytes: [u8]) -> str {
+    if tool != "generate_report" { return tool.clone() }
+    let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
+    if id.format == "SQLite" { return "inspect_database".clone() }
+    if id.format == "text" {
+        let text: str = std.text.from_utf8_lossy(bytes)
+        if text.trim().starts_with("{") { return "analyze_network_capture".clone() }
+        if text.contains("<html") || text.contains("<script") || text.contains("<!DOCTYPE") { return "analyze_website".clone() }
+        return "analyze_source".clone()
+    }
+    if id.format == "ZIP" {
+        let inventory: Option<ApkInventory> = apk_inventory(bytes)
+        if inventory is .Some(inv) && looks_like_apk(inv) { return "analyze_android".clone() }
+    }
+    "inspect_artifact".clone()
+}
+
+/// Runs the analysis named `tool` over one artifact and answers its findings, each stamped with
+/// the artifact and the method of the analysis that actually ran.
 pub fn run(tool: str, path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
+    let resolved: str = resolve_tool(tool, bytes)
+    let findings: Vec<fastrea.evidence.Finding> = dispatch(resolved, path, bytes)
+    fastrea.evidence.stamp(findings, path, method_for(resolved))
+}
+
+/// The analysis behind [[run]], before the source and method stamp.
+fn dispatch(tool: str, path: str, bytes: [u8]) -> Vec<fastrea.evidence.Finding> {
     if tool == "inspect_artifact" { return inspect_artifact(path, bytes) }
     if tool == "analyze_source" { return analyze_source(path, bytes) }
     if tool == "analyze_android" { return analyze_android(path, bytes) }
-    if tool == "generate_report" {
-        let findings: Vec<fastrea.evidence.Finding> = inspect_artifact(path, bytes)
-        let id: fastrea.artifacts.Identification = fastrea.artifacts.identify(bytes)
-        if id.kind == "text" {
-            return analyze_source(path, bytes)
-        }
-        return findings
-    }
+    if tool == "inspect_database" { return inspect_database(path, bytes) }
+    if tool == "analyze_network_capture" { return analyze_network_capture(path, bytes) }
+    if tool == "analyze_website" { return analyze_website(path, bytes) }
+    if tool == "inspect_project" { return inspect_project(path, bytes) }
     unsupported_tool(tool, path)
 }
 
@@ -190,30 +442,94 @@ pub fn run_json(tool: str, path: str, bytes: [u8]) -> str {
 test "inspect_artifact reports the format and the header fields of an ELF image" {
     let bytes: Vec<u8> = elf64_header_fixture(62u16, 0x401000u64)
     let findings: Vec<fastrea.evidence.Finding> = run("inspect_artifact", "bin/demo", bytes.view_of())
-    assert fastrea.evidence.count(findings, .Observed) >= 5u64
+    assert fastrea.evidence.count(findings, .Observed) >= 6u64
     assert fastrea.evidence.count(findings, .Unsupported) == 1u64
     let md: str = fastrea.reports.markdown("bin/demo", findings)
     assert md.contains("format is ELF")
     assert md.contains("architecture is x86-64 (64-bit)")
     assert md.contains("entry point is 0x0000000000401000")
+    assert md.contains("header-and-table-read")
 }
 
-test "analyze_source reports the language and counts" {
-    let text: Vec<u8> = std.bytes.of_str("import os\n\ndef main():\n    return 0\n")
+test "every finding carries the artifact and the method that produced it" {
+    let bytes: Vec<u8> = elf64_header_fixture(183u16, 0u64)
+    let findings: Vec<fastrea.evidence.Finding> = run("inspect_artifact", "bin/arm", bytes.view_of())
+    for f in findings {
+        assert f.source == "bin/arm"
+        assert f.method == "header-and-table-read"
+    }
+}
+
+test "analyze_source reports the language, counts and declarations" {
+    let text: Vec<u8> = std.bytes.of_str("import os\n\ndef main():\n    return 0\n\nclass Thing:\n    pass\n")
     let findings: Vec<fastrea.evidence.Finding> = run("analyze_source", "app/main.py", text.view_of())
     let md: str = fastrea.reports.markdown("app/main.py", findings)
     assert md.contains("language is Python")
     assert md.contains("1 import lines")
-    assert md.contains("1 top-level declarations")
+    assert md.contains("2 top-level declarations")
+    assert md.contains("1 function declarations and 1 type declarations")
+}
+
+test "inspect_database reads the schema of a SQLite fixture" {
+    let bytes: Vec<u8> = sqlite_fixture()
+    let findings: Vec<fastrea.evidence.Finding> = run("inspect_database", "data.db", bytes.view_of())
+    let md: str = fastrea.reports.markdown("data.db", findings)
+    assert md.contains("SQLite 3 database, page size 512")
+    assert md.contains("1 tables, 1 indexes, 1 views, 1 triggers")
+    assert md.contains("table users has 3 columns: id, name, email")
+    assert md.contains("sqlite-page-walk")
+}
+
+test "analyze_network_capture summarises a HAR document" {
+    let har: str = "{\"log\":{\"entries\":[{\"time\":12,\"request\":{\"method\":\"GET\",\"url\":\"https://api.example.invalid/v1/users\"},\"response\":{\"status\":200,\"content\":{\"mimeType\":\"application/json\"}}}]}}"
+    let findings: Vec<fastrea.evidence.Finding> = run("analyze_network_capture", "capture.har", std.bytes.of_str(har).view_of())
+    let md: str = fastrea.reports.markdown("capture.har", findings)
+    assert md.contains("1 captured requests")
+    assert md.contains("host api.example.invalid: 1 requests")
+    assert md.contains("status 200: 1 responses")
+}
+
+test "analyze_website reports structure, assets and routes" {
+    let html: str = "<html><head><title>Demo</title><script src=\"/a.js\"></script></head><body><a href=\"/about\">a</a></body></html>"
+    let findings: Vec<fastrea.evidence.Finding> = run("analyze_website", "index.html", std.bytes.of_str(html).view_of())
+    let md: str = fastrea.reports.markdown("index.html", findings)
+    assert md.contains("title is Demo")
+    assert md.contains("1 external scripts")
+    assert md.contains("route /about")
+}
+
+test "inspect_project classifies a path list" {
+    let listing: str = "README.md\npackage.json\nsrc/a.ts\nsrc/b.ts\nnode_modules/x/index.js\n"
+    let findings: Vec<fastrea.evidence.Finding> = run("inspect_project", "demo/", std.bytes.of_str(listing).view_of())
+    let md: str = fastrea.reports.markdown("demo/", findings)
+    assert md.contains("4 files under demo/")
+    assert md.contains("TypeScript: 2 files")
+    assert md.contains("dependency manifest package.json")
+}
+
+test "generate_report picks the analysis that fits the artifact" {
+    let db: Vec<u8> = sqlite_fixture()
+    assert resolve_tool("generate_report", db.view_of()) == "inspect_database"
+    let html: Vec<u8> = std.bytes.of_str("<!DOCTYPE html><html></html>")
+    assert resolve_tool("generate_report", html.view_of()) == "analyze_website"
+    let har: Vec<u8> = std.bytes.of_str("{\"log\":{\"entries\":[]}}")
+    assert resolve_tool("generate_report", har.view_of()) == "analyze_network_capture"
+    let source: Vec<u8> = std.bytes.of_str("fn main() {}\n")
+    assert resolve_tool("generate_report", source.view_of()) == "analyze_source"
+    let elf: Vec<u8> = elf64_header_fixture(62u16, 0u64)
+    assert resolve_tool("generate_report", elf.view_of()) == "inspect_artifact"
+    assert resolve_tool("inspect_database", elf.view_of()) == "inspect_database"
+    let findings: Vec<fastrea.evidence.Finding> = run("generate_report", "data.db", db.view_of())
+    assert findings[0].method == "sqlite-page-walk"
 }
 
 test "a tool this build cannot answer says so instead of guessing" {
     let empty: [u8] = []
-    let findings: Vec<fastrea.evidence.Finding> = run("analyze_website", "https://example.invalid", empty)
+    let findings: Vec<fastrea.evidence.Finding> = run("compare_runs", "a,b", empty)
     assert findings.len() == 1u64
     assert findings[0].certainty == .Unsupported
-    assert findings[0].detail.contains("network provider")
-    assert is_known_tool("analyze_website")
+    assert findings[0].detail.contains("two recorded runs")
+    assert is_known_tool("compare_runs")
     assert !is_known_tool("teleport")
 }
 
@@ -222,4 +538,5 @@ test "run_json is a JSON object with the tool name and findings" {
     let json: str = run_json("inspect_artifact", "bin/arm", bytes.view_of())
     assert json.starts_with("{\"tool\":\"inspect_artifact\",\"path\":\"bin/arm\",\"ok\":true")
     assert json.contains("architecture is arm64 (64-bit)")
+    assert json.contains("\"method\":\"header-and-table-read\"")
 }

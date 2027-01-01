@@ -1,0 +1,175 @@
+/// HTML document analysis: structure, assets, links and source-map references.
+///
+/// A scanner over the document text, not a browser: it reads tags, attribute values and the
+/// `sourceMappingURL` comments, and it never fetches anything the document names.
+namespace fastrea.analysis
+
+/// What the HTML scan found in one document.
+@derive(Eq, Show)
+pub struct HtmlSummary {
+    /// The `<title>` text, or `-` when the document has none.
+    pub title: str
+    /// `src` values of `<script>` elements that load a file.
+    pub scripts: Vec<str>
+    /// `href` values of `<link rel="stylesheet">` elements.
+    pub stylesheets: Vec<str>
+    /// Every `href` and `src` value, in document order.
+    pub urls: Vec<str>
+    /// `sourceMappingURL` targets named in the document or in inline scripts.
+    pub source_maps: Vec<str>
+    /// Root-relative paths (`/...`) seen in `href`/`src` values: static routes.
+    pub routes: Vec<str>
+    /// Number of `<script>` elements with no `src` (inline scripts).
+    pub inline_scripts: u64
+}
+
+/// The longest list one document scan returns for a single kind.
+priv const MAX_ITEMS: u64 = 4096
+
+/// The value of the attribute `name` on the tag text `tag`, or `None` when the tag has no such
+/// attribute. Both quote styles are read.
+fn attribute(tag: str, name: str) -> Option<str> {
+    let needle: str = "${name}="
+    let .Some(pos) = (try std.text.find(tag, needle)).ok() else { return .None }
+    let start: u64 = pos + needle.len()
+    if start >= tag.len { return .None }
+    let quote: u8 = tag.byte(start)
+    if quote != 34u8 && quote != 39u8 { return .None }
+    let rest: str = tag[start + 1u64..tag.len()]
+    let .Some(end) = (try std.text.find(rest, if quote == 34u8 { "\"" } else { "'" })).ok() else { return .None }
+    .Some(rest[0u64..end].clone())
+}
+
+/// Pushes `value` into `list` when it is not already there.
+fn html_push_unique(mut list: Vec<str>, value: str) {
+    if !list.contains(value) { list.push(value.clone()) }
+}
+
+/// Whether `tag` is a `<script` tag with a `src` attribute.
+fn is_script_with_src(tag: str) -> bool {
+    tag.starts_with("<script") && attribute(tag, "src") is .Some(_)
+}
+
+/// Scans one HTML document. `text` is the document as text; nothing is fetched.
+pub fn summarize_html(text: str) -> HtmlSummary {
+    let scripts: Vec<str> = []
+    let stylesheets: Vec<str> = []
+    let urls: Vec<str> = []
+    let routes: Vec<str> = []
+    let source_maps: Vec<str> = []
+    let title: str = "-"
+    let inline_scripts: u64 = 0
+
+    // <title>
+    let title_at: Option<u64> = try { .Some(std.text.find(text, "<title>")?) } catch { std.NotFound { .. } => .None }
+    if title_at is .Some(start) {
+        let rest: str = text[start + 7u64..text.len()]
+        let close: Option<u64> = try { .Some(std.text.find(rest, "</title>")?) } catch { std.NotFound { .. } => .None }
+        if close is .Some(end) { title = rest[0u64..end].trim().clone() }
+    }
+
+    // tags: walk every '<' ... '>' span
+    let i: u64 = 0
+    loop (k: u64 = 0u64) {
+        if i >= text.len { break }
+        if text.byte(i) == 60u8 {
+            let close: Option<u64> = try { .Some(std.text.find(text[i..text.len()], ">")?) } catch { std.NotFound { .. } => .None }
+            let .Some(rel) = close else { break }
+            let tag: str = text[i..i + rel + 1u64].clone()
+            if tag.starts_with("<script") {
+                if attribute(tag, "src") is .Some(src) {
+                    if scripts.len() < MAX_ITEMS { scripts.push(src.clone()) }
+                    html_push_unique(mut urls, src)
+                } else if inline_scripts < MAX_ITEMS { inline_scripts += 1u64 }
+            }
+            if tag.starts_with("<link") {
+                let rel_value: Option<str> = attribute(tag, "rel")
+                if rel_value is .Some(rel_name) && rel_name.contains("stylesheet") {
+                    if attribute(tag, "href") is .Some(href) {
+                        if stylesheets.len() < MAX_ITEMS { stylesheets.push(href.clone()) }
+                    }
+                }
+            }
+            if attribute(tag, "href") is .Some(href) {
+                html_push_unique(mut urls, href)
+            }
+            if attribute(tag, "src") is .Some(src) && !tag.starts_with("<script") {
+                html_push_unique(mut urls, src)
+            }
+            i = i + rel + 1u64
+            continue(k + 1u64)
+        }
+        i = i + 1u64
+        continue(k + 1u64)
+    }
+
+    // static routes: root-relative href/src values
+    for u in urls {
+        if u.starts_with("/") && !u.starts_with("//") {
+            html_push_unique(mut routes, u.clone())
+        }
+    }
+
+    // sourceMappingURL=... (comment in a script or in an inline block)
+    let marker: str = "sourceMappingURL="
+    let from: u64 = 0u64
+    loop (k: u64 = 0u64) {
+        if source_maps.len() >= MAX_ITEMS { break }
+        let found: Option<u64> = try { .Some(std.text.find(text[from..text.len()], marker)?) } catch { std.NotFound { .. } => .None }
+        let .Some(rel) = found else { break }
+        let start: u64 = from + rel + marker.len()
+        let end: u64 = start
+        loop (m: u64 = 0u64) {
+            if end >= text.len { break }
+            let b: u8 = text.byte(end)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 42u8 || b == 47u8 || b == 60u8 || b == 62u8 || b == 34u8 || b == 39u8 { break }
+            end = end + 1u64
+            continue(m + 1u64)
+        }
+        if end > start {
+            html_push_unique(mut source_maps, text[start..end].clone())
+        }
+        from = end
+        if from >= text.len { break }
+        continue(k + 1u64)
+    }
+
+    HtmlSummary {
+        title: title.clone(),
+        scripts: scripts.clone(),
+        stylesheets: stylesheets.clone(),
+        urls: urls.clone(),
+        source_maps: source_maps.clone(),
+        routes: routes.clone(),
+        inline_scripts: inline_scripts,
+    }
+}
+
+test "scans scripts, stylesheets, links and routes" {
+    let html: str = "<html><head><title>Demo</title><link rel=\"stylesheet\" href=\"/assets/app.css\"><script src=\"/assets/app.js\"></script><script>var x=1;</script></head><body><a href=\"/about\">About</a><a href=\"https://example.invalid/x\">x</a></body></html>"
+    let s: HtmlSummary = summarize_html(html)
+    assert s.title == "Demo"
+    assert s.scripts.len() == 1u64
+    assert s.scripts[0] == "/assets/app.js"
+    assert s.stylesheets.len() == 1u64
+    assert s.stylesheets[0] == "/assets/app.css"
+    assert s.inline_scripts == 1u64
+    assert s.routes.contains("/about")
+    assert s.urls.contains("https://example.invalid/x")
+}
+
+test "reads source-map references" {
+    let html: str = "<script src=\"/a.js\"></script><!-- //# sourceMappingURL=a.js.map --><script>//# sourceMappingURL=b.js.map</script>"
+    let s: HtmlSummary = summarize_html(html)
+    assert s.source_maps.len() == 2u64
+    assert s.source_maps[0] == "a.js.map"
+    assert s.source_maps[1] == "b.js.map"
+}
+
+test "a document with no tags is answered, not refused" {
+    let s: HtmlSummary = summarize_html("plain text")
+    assert s.title == "-"
+    assert s.scripts.len() == 0u64
+    assert s.urls.len() == 0u64
+    assert s.inline_scripts == 0u64
+}

@@ -63,6 +63,9 @@ jobs:
       - name: Build the fast-rea binary
         run: blood build . -o fast-rea
 
+      - name: Native test run
+        run: blood test .
+
       - name: Smoke test the binary
         run: |
           set -eu
@@ -70,7 +73,39 @@ jobs:
           ./fast-rea --help
           ./fast-rea providers
           ./fast-rea doctor
-          # a 64-byte ELF header fixture: identify it
+
+          # ELF: a 64-byte ELF64 header fixture
           printf '\177ELF\002\001\001' > /tmp/elf.bin
           head -c 57 /dev/zero >> /tmp/elf.bin
-          ./fast-rea inspect /tmp/elf.bin
+          ./fast-rea inspect /tmp/elf.bin | tee /tmp/elf.md
+          grep -q "format is ELF" /tmp/elf.md
+
+          # SQLite: a two-table database built with python3
+          python3 - <<'PY'
+          import sqlite3
+          c = sqlite3.connect('/tmp/demo.db')
+          c.execute("PRAGMA page_size=512")
+          c.execute("CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)")
+          c.execute("CREATE INDEX idx_name ON users(name)")
+          c.commit(); c.close()
+          PY
+          ./fast-rea inspect /tmp/demo.db | tee /tmp/db.md
+          grep -q "sqlite_master b-tree walk" /tmp/db.md
+
+          # HAR and HTML
+          printf '{"log":{"entries":[{"time":1,"request":{"method":"GET","url":"https://example.invalid/a"},"response":{"status":200,"content":{"mimeType":"text/plain"}}}]}}' > /tmp/capture.har
+          ./fast-rea --json inspect /tmp/capture.har | tee /tmp/har.json
+          grep -q '"method":"har-json-read"' /tmp/har.json
+          printf '<html><head><title>Demo</title><script src="/a.js"></script></head><body><a href="/about">a</a></body></html>' > /tmp/index.html
+          ./fast-rea inspect /tmp/index.html | tee /tmp/html.md
+          grep -q "title is Demo" /tmp/html.md
+
+          # project inventory, JSON output and output file
+          ./fast-rea project . | tee /tmp/project.md
+          grep -q "files under" /tmp/project.md
+          ./fast-rea report /tmp/index.html -o /tmp/report.md
+          test -s /tmp/report.md
+
+          # MCP: one tools/list request
+          printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | ./fast-rea mcp | tee /tmp/mcp.json
+          grep -q '"inspect_database"' /tmp/mcp.json

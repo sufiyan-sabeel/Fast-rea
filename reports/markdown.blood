@@ -13,13 +13,15 @@ pub fn markdown(title: str, findings: Vec<fastrea.evidence.Finding>) -> str {
     out.push("${fastrea.evidence.count(findings, .Derived)} derived, ")
     out.push("${fastrea.evidence.count(findings, .Hypothesis)} hypothesis, ")
     out.push("${fastrea.evidence.count(findings, .Unsupported)} unsupported.\n\n")
-    out.push("| Certainty | Finding | Evidence |\n")
-    out.push("| --- | --- | --- |\n")
+    out.push("| Certainty | Finding | Evidence | Method |\n")
+    out.push("| --- | --- | --- | --- |\n")
     for f in findings {
         out.push("| ${fastrea.evidence.certainty_label(f.certainty)} | ")
         out.push(escape_cell(f.claim))
         out.push(" | ")
         out.push(escape_cell(f.detail))
+        out.push(" | ")
+        out.push(escape_cell(if f.method.len() > 0u64 { f.method.clone() } else { "-".clone() }))
         out.push(" |\n")
     }
     out
@@ -41,11 +43,13 @@ fn escape_cell(text: str) -> str {
 
 /// One finding as a JSON object.
 pub fn finding_json(f: fastrea.evidence.Finding) -> str {
-    let keys: Vec<str> = ["claim", "certainty", "detail"]
+    let keys: Vec<str> = ["claim", "certainty", "detail", "source", "method"]
     let values: Vec<str> = [
         fastrea.core.quote(f.claim),
         fastrea.core.quote(fastrea.evidence.certainty_label(f.certainty)),
         fastrea.core.quote(f.detail),
+        fastrea.core.quote(f.source),
+        fastrea.core.quote(f.method),
     ]
     fastrea.core.object(keys, values)
 }
@@ -75,8 +79,11 @@ test "markdown counts every certainty and escapes table cells" {
     let md: str = markdown("demo", findings)
     assert md.starts_with("# demo\n\n")
     assert md.contains("3 total, 1 observed, 0 derived, 1 hypothesis, 1 unsupported")
-    assert md.contains("| observed | format is ELF | magic at 0 |")
+    assert md.contains("| observed | format is ELF | magic at 0 | - |")
     assert md.contains("string zlib \\| present")
+    let stamped: Vec<fastrea.evidence.Finding> = fastrea.evidence.stamp(findings, "bin/demo", "elf-header")
+    let md2: str = markdown("bin/demo", stamped)
+    assert md2.contains("| observed | format is ELF | magic at 0 | elf-header |")
 }
 
 test "result_json carries the tool, the path and every finding" {
@@ -86,4 +93,6 @@ test "result_json carries the tool, the path and every finding" {
     assert json.contains("\"claim\":\"a\\\"b\"")
     assert json.contains("\"certainty\":\"observed\"")
     assert json.contains("\"detail\":\"c\\nd\"")
+    assert json.contains("\"source\":\"\"")
+    assert json.contains("\"method\":\"\"")
 }

@@ -120,3 +120,76 @@ test "refuses a container that is not readable" {
     let junk: Vec<u8> = std.bytes.of_str("not an archive")
     assert apk_inventory(junk.view_of()) is .None
 }
+
+/// The header of one DEX file.
+@derive(Eq, Show)
+pub struct DexInfo {
+    /// DEX format version from the magic (`035`, `037`, `038`, `039`, `040`).
+    pub version: str
+    /// File size recorded in the header.
+    pub file_size: u64
+    /// Number of strings in the string table.
+    pub string_count: u64
+    /// Number of class definitions.
+    pub class_count: u64
+}
+
+/// Reads the header of a `classes.dex` image. Answers `None` when the magic is not `dex\n`.
+pub fn dex_info(bytes: [u8]) -> Option<DexInfo> {
+    let magic: Vec<u8> = [0x64u8, 0x65u8, 0x78u8, 0x0au8]
+    if !fastrea.core.starts_with(bytes, magic.view_of()) { return .None }
+    if bytes.len < 112u64 { return .None }
+    let version: str = fastrea.core.ascii_prefix(bytes[4u64..8u64], 3u64)
+    let file_size: u64 = (fastrea.core.u32_le(bytes, 32u64) ?? 0u32).to_u64()
+    let string_count: u64 = (fastrea.core.u32_le(bytes, 56u64) ?? 0u32).to_u64()
+    let class_count: u64 = (fastrea.core.u32_le(bytes, 96u64) ?? 0u32).to_u64()
+    .Some(DexInfo { version: version.clone(), file_size: file_size, string_count: string_count, class_count: class_count })
+}
+
+/// The manifest of an APK: the `AndroidManifest.xml` entry, decoded and parsed.
+pub fn apk_manifest(bytes: [u8]) -> Option<fastrea.analysis.AxmlManifest> {
+    let listed: Option<Vec<fastrea.artifacts.ZipEntry>> = fastrea.artifacts.entries(bytes)
+    let .Some(list) = listed else { return .None }
+    let entry: Option<fastrea.artifacts.ZipEntry> = fastrea.artifacts.find_entry(list, "AndroidManifest.xml")
+    let .Some(found) = entry else { return .None }
+    let raw: Option<Vec<u8>> = fastrea.artifacts.entry_bytes(bytes, found)
+    let .Some(manifest_bytes) = raw else { return .None }
+    fastrea.analysis.parse_manifest(manifest_bytes.view_of())
+}
+
+/// The header of the first `classes*.dex` entry, if the archive holds one.
+pub fn apk_first_dex(bytes: [u8]) -> Option<DexInfo> {
+    let listed: Option<Vec<fastrea.artifacts.ZipEntry>> = fastrea.artifacts.entries(bytes)
+    let .Some(list) = listed else { return .None }
+    for e in list {
+        if e.is_directory { continue }
+        if !is_dex_file(e.name) { continue }
+        let raw: Option<Vec<u8>> = fastrea.artifacts.entry_bytes(bytes, e.clone())
+        if raw is .Some(data) { return dex_info(data.view_of()) }
+    }
+    .None
+}
+
+test "a DEX header is read from its magic and counts" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(112u64)
+    b.set(0u64, 0x64u8)
+    b.set(1u64, 0x65u8)
+    b.set(2u64, 0x78u8)
+    b.set(3u64, 0x0au8)
+    b.set(4u64, 0x30u8)
+    b.set(5u64, 0x33u8)
+    b.set(6u64, 0x35u8)
+    b.put_u32_le(32u64, 4096u32)
+    b.put_u32_le(56u64, 120u32)
+    b.put_u32_le(96u64, 12u32)
+    let bytes: Vec<u8> = std.bytes.Bytes.into_vec(move b)
+    let info: Option<DexInfo> = dex_info(bytes.view_of())
+    assert info is .Some(_)
+    let .Some(d) = info else { return }
+    assert d.version == "035"
+    assert d.file_size == 4096u64
+    assert d.string_count == 120u64
+    assert d.class_count == 12u64
+    let not_dex: Vec<u8> = std.bytes.of_str("not a dex file")
+    assert dex_info(not_dex.view_of()) is .None
+}

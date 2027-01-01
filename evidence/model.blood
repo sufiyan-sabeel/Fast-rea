@@ -30,6 +30,31 @@ pub struct Finding {
     /// The observation behind the claim: the offset, the field, the file or the reason it is
     /// unsupported. Never empty.
     pub detail: str
+    /// The artifact the finding is about, as the caller named it. Stamped by the analysis engine.
+    pub source: str = ""
+    /// How the finding was produced: the reader or scanner that read the bytes. Stamped by the
+    /// analysis engine.
+    pub method: str = ""
+}
+
+/// The same finding with its source artifact and analysis method recorded.
+pub fn with_source(move f: Finding, source: str, method: str) -> Finding {
+    Finding {
+        claim: f.claim.clone(),
+        certainty: f.certainty,
+        detail: f.detail.clone(),
+        source: source.clone(),
+        method: method.clone(),
+    }
+}
+
+/// Stamps every finding of `findings` with the artifact and the method that produced it.
+pub fn stamp(findings: Vec<Finding>, source: str, method: str) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for f in findings {
+        out.push(with_source(f.clone(), source, method))
+    }
+    out
 }
 
 /// A finding read directly out of the artifact bytes.

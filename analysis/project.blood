@@ -1,0 +1,133 @@
+/// Project inventory: what a directory of files is made of.
+///
+/// The caller walks the directory and passes the relative paths in; this module classifies them
+/// without touching the file system, so the classification is testable on a plain list.
+namespace fastrea.analysis
+
+/// The inventory of a set of project files.
+@derive(Eq, Show)
+pub struct ProjectSummary {
+    /// Number of files listed.
+    pub files: u64,
+    /// Language counts, most frequent first.
+    pub languages: Vec<(str, u64)>,
+    /// Dependency manifests found (`package.json`, `Cargo.toml`, `go.mod`, `package.blood`, ...).
+    pub manifests: Vec<str>,
+    /// Configuration files found (`tsconfig.json`, `.env`, `Dockerfile`, `Makefile`, ...).
+    pub configs: Vec<str>,
+    /// The files that are not recognised as source, manifest or config, up to the cap.
+    pub other: Vec<str>,
+}
+
+/// The most files one inventory keeps per list.
+pub const MAX_PROJECT_FILES: u64 = 50_000
+
+/// The file name of a path (the part after the last `/`).
+pub fn base_name(path: str) -> str {
+    let cut: u64 = 0
+    loop (i: u64 = 0u64) {
+        if i >= path.len { break }
+        if path.byte(i) == 47u8 { cut = i + 1u64 }
+        continue(i + 1u64)
+    }
+    path[cut..path.len()].clone()
+}
+
+/// Whether `name` is a dependency manifest.
+pub fn is_manifest(name: str) -> bool {
+    name == "package.json" || name == "package-lock.json" || name == "Cargo.toml" || name == "go.mod"
+        || name == "go.sum" || name == "package.blood" || name == "workspace.blood"
+        || name == "requirements.txt" || name == "pyproject.toml" || name == "pom.xml"
+        || name == "build.gradle" || name == "build.gradle.kts" || name == "Gemfile"
+        || name == "composer.json" || name == "mix.exs" || name == "Podfile" || name == "Package.swift"
+}
+
+/// Whether `name` is a configuration file worth naming in a project report.
+pub fn is_config(name: str) -> bool {
+    name == "tsconfig.json" || name == "Dockerfile" || name == "Makefile" || name == ".env"
+        || name == ".gitignore" || name == ".dockerignore" || name == "flake.nix" || name == "nix"
+        || name == "tsconfig.build.json" || name == "vitest.config.ts" || name == "vite.config.ts"
+        || name == "webpack.config.js" || name == "justfile" || name == "Justfile"
+        || name == ".editorconfig" || name == "biome.json" || name == "eslint.config.js"
+        || name == ".github"
+}
+
+/// Whether `path` is a dependency or configuration directory entry (`.git`, `node_modules`, ...).
+pub fn is_noise_dir(path: str) -> bool {
+    path.starts_with(".git/") || path.starts_with("node_modules/") || path.starts_with("target/")
+        || path.starts_with("dist/") || path.starts_with("build/") || path.starts_with(".venv/")
+}
+
+/// The language of `path`, reusing the source scanner's extension table.
+pub fn language_of_path(path: str) -> str {
+    fastrea.analysis.language_for_path(path)
+}
+
+/// Bumps the counter of `key` in a `(key, count)` list.
+fn count_up(mut counts: Vec<(str, u64)>, key: str) {
+    for i in 0..counts.len() {
+        if counts[i].0 == key {
+            let (k, n) = counts[i]
+            counts[i] = (k.clone(), n + 1u64)
+            return
+        }
+    }
+    counts.push((key.clone(), 1u64))
+}
+
+/// Inventories a list of relative file paths. Noise directories (`.git/`, `node_modules/`, ...)
+/// are skipped.
+pub fn summarize_project(paths: Vec<str>) -> ProjectSummary {
+    let languages: Vec<(str, u64)> = []
+    let manifests: Vec<str> = []
+    let configs: Vec<str> = []
+    let other: Vec<str> = []
+    let files: u64 = 0
+    for path in paths {
+        if files >= MAX_PROJECT_FILES { break }
+        if is_noise_dir(path) { continue }
+        files = files + 1u64
+        let name: str = base_name(path)
+        if is_manifest(name) { manifests.push(path.clone()) }
+        if is_config(name) { configs.push(path.clone()) }
+        let language: str = language_of_path(path)
+        if language != "unknown" && language != "JSON" && language != "Markdown" {
+            count_up(mut languages, language)
+        } else if !is_manifest(name) && !is_config(name) && other.len() < 200u64 {
+            other.push(path.clone())
+        }
+    }
+    ProjectSummary {
+        files: files,
+        languages: languages.clone(),
+        manifests: manifests.clone(),
+        configs: configs.clone(),
+        other: other.clone(),
+    }
+}
+
+test "classifies a small project tree" {
+    let paths: Vec<str> = [
+        "README.md", "package.json", "tsconfig.json", "src/main.ts", "src/util.ts",
+        "src/lib.rs", "node_modules/left-pad/index.js", "Dockerfile", "package.blood",
+    ]
+    let summary: ProjectSummary = summarize_project(paths)
+    assert summary.files == 8u64
+    assert summary.manifests.len() == 2u64
+    assert summary.manifests.contains("package.json")
+    assert summary.manifests.contains("package.blood")
+    assert summary.configs.contains("tsconfig.json")
+    assert summary.configs.contains("Dockerfile")
+    let ts: u64 = 0
+    for (language, n) in summary.languages {
+        if language == "TypeScript" { ts = n }
+    }
+    assert ts == 2u64
+}
+
+test "base_name and noise directories" {
+    assert base_name("a/b/c.ts") == "c.ts"
+    assert base_name("c.ts") == "c.ts"
+    assert is_noise_dir("node_modules/x/index.js")
+    assert !is_noise_dir("src/index.js")
+}

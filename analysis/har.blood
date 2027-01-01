@@ -1,0 +1,204 @@
+/// HTTP Archive (HAR) analysis: requests, hosts, endpoints and status codes.
+///
+/// The capture is read with `std.json.Cursor`; nothing is fetched and no header value is kept
+/// except the ones summarised here (method, URL, status, MIME type, time).
+namespace fastrea.analysis
+
+/// One host and how many requests it received.
+@derive(Eq, Show)
+pub struct HarHost {
+    /// Host name (no scheme, no path).
+    pub host: str
+    /// Requests to this host.
+    pub requests: u64
+}
+
+/// One HTTP status code and how many responses carried it.
+@derive(Eq, Show)
+pub struct HarStatus {
+    /// Status code, or 0 when the entry recorded none.
+    pub code: u64
+    /// Responses with this code.
+    pub count: u64
+}
+
+/// One request/response pair of the capture.
+@derive(Eq, Show)
+pub struct HarRequest {
+    /// HTTP method, uppercase.
+    pub method: str
+    /// Full request URL.
+    pub url: str
+    /// Host of the URL.
+    pub host: str
+    /// Path of the URL (with its query string).
+    pub path: str
+    /// Response status code, or 0 when the entry has none.
+    pub status: u64
+    /// Response MIME type, or `-`.
+    pub mime: str
+    /// Recorded total time in milliseconds.
+    pub time_ms: u64
+}
+
+/// The summary of one HAR capture.
+@derive(Eq, Show)
+pub struct HarSummary {
+    /// Number of entries read.
+    pub entries: u64
+    /// Hosts with the most requests first.
+    pub hosts: Vec<HarHost>
+    /// Status codes with the most responses first.
+    pub statuses: Vec<HarStatus>
+    /// The requests, in capture order.
+    pub requests: Vec<HarRequest>
+}
+
+/// The most entries one capture summary keeps.
+pub const MAX_HAR_ENTRIES: u64 = 20_000
+
+/// Splits a URL into `(host, path)`. A URL without `://` is treated as a path with an empty host.
+pub fn split_url(url: str) -> (str, str) {
+    let scheme_end: Option<u64> = try { .Some(std.text.find(url, "://")?) } catch { std.NotFound { .. } => .None }
+    let .Some(at) = scheme_end else { return ("".clone(), url.clone()) }
+    let rest: str = url[at + 3u64..url.len()]
+    let slash: Option<u64> = try { .Some(std.text.find(rest, "/")?) } catch { std.NotFound { .. } => .None }
+    let .Some(cut) = slash else { return (rest.clone(), "/".clone()) }
+    (rest[0u64..cut].clone(), rest[cut..rest.len()].clone())
+}
+
+/// Bumps the counter of `key` in a `(key, count)` list, appending a new row when absent.
+fn bump(mut counts: Vec<(str, u64)>, key: str) {
+    loop (i: u64 = 0u64) {
+        if i >= counts.len() {
+            counts.push((key.clone(), 1u64))
+            return
+        }
+        if counts[i].0 == key {
+            let (k, n) = counts[i]
+            counts[i] = (k.clone(), n + 1u64)
+            return
+        }
+        continue(i + 1u64)
+    }
+}
+
+/// Sorts a `(key, count)` list by count, highest first, keeping the first-seen order on ties.
+fn by_count_desc(items: Vec<(str, u64)>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let used: Vec<bool> = Vec.filled(items.len(), false)
+    for _ in 0..items.len() {
+        let best: u64 = 0u64
+        let best_count: u64 = 0u64
+        let have: bool = false
+        for j in 0..items.len() {
+            if used[j] { continue }
+            if !have || items[j].1 > best_count {
+                best = j
+                best_count = items[j].1
+                have = true
+            }
+        }
+        if have {
+            used[best] = true
+            out.push(items[best].clone())
+        }
+    }
+    out
+}
+
+/// Reads one HAR capture. Answers `None` when the text is not a HAR document.
+pub fn summarize_har(text: str) -> Option<HarSummary> {
+    let src: Vec<u8> = std.bytes.of_str(text)
+    let root: std.json.Cursor = std.json.Cursor.new(src.view_of())
+    let log: Option<std.json.Cursor> = try { root.get_field("log")? } catch { std.json.Bad { .. } => .None }
+    let .Some(log_cursor) = log else { return .None }
+    let entries_cursor: Option<std.json.Cursor> = try { log_cursor.get_field("entries")? } catch { std.json.Bad { .. } => .None }
+    let .Some(entries) = entries_cursor else { return .None }
+    let requests: Vec<HarRequest> = []
+    let host_counts: Vec<(str, u64)> = []
+    let status_counts: Vec<(str, u64)> = []
+    let walk: std.json.Cursor = entries
+    let total: u64 = 0
+    loop (i: u64 = 0u64) {
+        if total >= MAX_HAR_ENTRIES { break }
+        let next: Option<std.json.Cursor> = try { walk.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(entry) = next else { break }
+        let request_cursor: Option<std.json.Cursor> = try { entry.get_field("request")? } catch { std.json.Bad { .. } => .None }
+        let response_cursor: Option<std.json.Cursor> = try { entry.get_field("response")? } catch { std.json.Bad { .. } => .None }
+        let method: str = if request_cursor is .Some(r) { (try { r.opt_str("method")? } catch { std.json.Bad { .. } => .None }) ?? "GET" } else { "-".clone() }
+        let url: str = if request_cursor is .Some(r) { (try { r.opt_str("url")? } catch { std.json.Bad { .. } => .None }) ?? "" } else { "" }
+        let status: u64 = if response_cursor is .Some(r) { (try { r.opt_u64("status")? } catch { std.json.Bad { .. } => .None }) ?? 0u64 } else { 0u64 }
+        let mime: str = if response_cursor is .Some(r) {
+            let content: Option<std.json.Cursor> = try { r.get_field("content")? } catch { std.json.Bad { .. } => .None }
+            if content is .Some(c) { (try { c.opt_str("mimeType")? } catch { std.json.Bad { .. } => .None }) ?? "-" } else { "-".clone() }
+        } else { "-".clone() }
+        let time_ms: u64 = (try { entry.opt_u64("time")? } catch { std.json.Bad { .. } => .None }) ?? 0u64
+        let (host, path) = split_url(url)
+        requests.push(HarRequest {
+            method: method.clone(),
+            url: url.clone(),
+            host: host.clone(),
+            path: path.clone(),
+            status: status,
+            mime: mime.clone(),
+            time_ms: time_ms,
+        })
+        if host.len() > 0u64 { bump(mut host_counts, host) }
+        bump(mut status_counts, "${status}")
+        total = total + 1u64
+        continue(i + 1u64)
+    }
+    let hosts: Vec<HarHost> = []
+    for (name, n) in by_count_desc(host_counts) {
+        hosts.push(HarHost { host: name.clone(), requests: n })
+    }
+    let statuses: Vec<HarStatus> = []
+    for (code_text, n) in by_count_desc(status_counts) {
+        statuses.push(HarStatus { code: std.num.parse_u64(code_text.trim()) ?? 0u64, count: n })
+    }
+    .Some(HarSummary {
+        entries: total,
+        hosts: hosts.clone(),
+        statuses: statuses.clone(),
+        requests: requests.clone(),
+    })
+}
+
+test "reads methods, hosts, statuses and times out of a capture" {
+    let har: str = "{\"log\":{\"entries\":[{\"time\":12,\"request\":{\"method\":\"GET\",\"url\":\"https://api.example.invalid/v1/users?page=1\"},\"response\":{\"status\":200,\"content\":{\"mimeType\":\"application/json\"}}},{\"time\":30,\"request\":{\"method\":\"POST\",\"url\":\"https://api.example.invalid/v1/users\"},\"response\":{\"status\":201,\"content\":{\"mimeType\":\"application/json\"}}},{\"time\":5,\"request\":{\"method\":\"GET\",\"url\":\"https://cdn.example.invalid/app.js\"},\"response\":{\"status\":404,\"content\":{\"mimeType\":\"text/javascript\"}}}]}}"
+    let summary: Option<HarSummary> = summarize_har(har)
+    assert summary is .Some(_)
+    let .Some(s) = summary else { return }
+    assert s.entries == 3u64
+    assert s.requests.len() == 3u64
+    assert s.requests[0].method == "GET"
+    assert s.requests[0].host == "api.example.invalid"
+    assert s.requests[0].path == "/v1/users?page=1"
+    assert s.requests[0].status == 200u64
+    assert s.requests[0].mime == "application/json"
+    assert s.requests[0].time_ms == 12u64
+    assert s.hosts.len() == 2u64
+    assert s.hosts[0].host == "api.example.invalid"
+    assert s.hosts[0].requests == 2u64
+    assert s.statuses.len() == 3u64
+    assert s.statuses[0].code == 200u64
+}
+
+test "a document that is not a HAR capture is refused" {
+    assert summarize_har("{\"hello\":1}") is .None
+    assert summarize_har("not json") is .None
+    assert summarize_har("") is .None
+}
+
+test "split_url separates host and path" {
+    let (host, path) = split_url("https://example.invalid/a/b?c=1")
+    assert host == "example.invalid"
+    assert path == "/a/b?c=1"
+    let (h2, p2) = split_url("https://example.invalid")
+    assert h2 == "example.invalid"
+    assert p2 == "/"
+    let (h3, p3) = split_url("/local")
+    assert h3 == ""
+    assert p3 == "/local"
+}

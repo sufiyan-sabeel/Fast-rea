@@ -18,6 +18,8 @@ pub struct ZipEntry {
     pub uncompressed_size: u64
     /// Whether the name ends with `/` (a directory entry).
     pub is_directory: bool
+    /// Offset of this entry's local file header, as recorded in the central directory.
+    pub local_offset: u64
 }
 
 /// The most entries Fast-rea will list from one archive.
@@ -89,6 +91,8 @@ pub fn entries(bytes: [u8]) -> Option<Vec<ZipEntry>> {
         let .Some(name_start) = name_at else { return .None }
         let name_span: Option<[u8]> = fastrea.core.span(bytes, name_start, nl.to_u64())
         let .Some(raw_name) = name_span else { return .None }
+        let local_at: Option<u32> = fastrea.core.u32_le(bytes, pos + 42u64)
+        let .Some(local_offset) = local_at else { return .None }
         let name: str = std.text.from_utf8_lossy(raw_name)
         let is_directory: bool = name.len() > 0u64 && name.byte(name.len() - 1u64) == 47u8
         out.push(ZipEntry {
@@ -97,12 +101,40 @@ pub fn entries(bytes: [u8]) -> Option<Vec<ZipEntry>> {
             compressed_size: c.to_u64(),
             uncompressed_size: u.to_u64(),
             is_directory,
+            local_offset: local_offset.to_u64(),
         })
         let step: u64 = 46u64 + nl.to_u64() + el.to_u64() + cl.to_u64()
         let next: Option<u64> = fastrea.core.checked_add(pos, step)
         let .Some(next_pos) = next else { return .None }
         pos = next_pos
         continue(i + 1u64)
+    }
+    .None
+}
+
+/// The decompressed bytes of `entry`, or `None` when the local header is malformed, the method is
+/// not stored (0) or deflate (8), or the entry is a ZIP64 placeholder.
+pub fn entry_bytes(bytes: [u8], entry: ZipEntry) -> Option<Vec<u8>> {
+    if entry.is_directory || is_zip64_entry(entry) { return .None }
+    let at: u64 = entry.local_offset
+    let sig: Option<u32> = fastrea.core.u32_le(bytes, at)
+    let .Some(local_sig) = sig else { return .None }
+    if local_sig != 0x0403_4b50u32 { return .None }
+    let name_len: Option<u16> = fastrea.core.u16_le(bytes, at + 26u64)
+    let extra_len: Option<u16> = fastrea.core.u16_le(bytes, at + 28u64)
+    let (.Some(nl), .Some(el)) = (name_len, extra_len) else { return .None }
+    let data_at: Option<u64> = fastrea.core.checked_add(at, 30u64 + nl.to_u64() + el.to_u64())
+    let .Some(start) = data_at else { return .None }
+    let raw: Option<[u8]> = fastrea.core.span(bytes, start, entry.compressed_size)
+    let .Some(compressed) = raw else { return .None }
+    if entry.method == 0u16 {
+        return .Some(compressed.to_vec())
+    }
+    if entry.method == 8u16 {
+        let limit: u64 = entry.uncompressed_size + 64u64
+        let inflated: Option<Vec<u8>> = try { .Some(std.compress.deflate.inflate_raw(compressed, limit)?) }
+            catch { _ => .None }
+        return inflated
     }
     .None
 }

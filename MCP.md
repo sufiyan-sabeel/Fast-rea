@@ -13,24 +13,25 @@ fast-rea mcp        # newline-delimited JSON-RPC on stdin, answers on stdout
 - Protocol revision: `2025-06-18` (reported in `initialize`).
 - Methods: `initialize`, `ping`, `tools/list`, `tools/call`.
 - Notifications (`notifications/*`) get no response.
-- Errors: `-32700` malformed request, `-32601` unknown method, `-32602` bad parameters.
+- Errors: `-32700` malformed request, `-32601` unknown method, `-32602` bad parameters
+  (missing `params`, missing `params.name`, unknown tool, missing `arguments.path`).
 
 ## Tools
 
 Every tool takes one argument, `path`, and answers the MCP content envelope with a JSON
-document: `{"tool","path","ok","findings":[{"claim","certainty","detail"}]}`.
+document: `{"tool","path","ok","findings":[{"claim","certainty","detail","source","method"}]}`.
 
-| Tool | Implemented |
+| Tool | Implementation |
 | --- | --- |
-| `inspect_artifact` | yes — identification, headers, sections, imports |
-| `analyze_source` | yes — language, lines, imports, declarations |
-| `analyze_android` | yes — APK inventory |
-| `generate_report` | yes — the same findings, as a report payload |
-| `inspect_project` | no — `Unsupported` finding |
-| `analyze_website` | no — `Unsupported` finding |
-| `inspect_database` | no — `Unsupported` finding |
-| `analyze_network_capture` | no — `Unsupported` finding |
-| `compare_runs` | no — `Unsupported` finding |
+| `inspect_artifact` | identification, ELF64/Mach-O 64/PE headers, sections, imports, debug sections, relocations, strings |
+| `analyze_source` | language, lines, imports, declarations, function and type names |
+| `analyze_android` | APK inventory, binary `AndroidManifest.xml` (package, version, SDK levels, permissions, components), DEX header |
+| `inspect_database` | SQLite header and `sqlite_master` schema: tables, columns, indexes, views, triggers |
+| `analyze_network_capture` | HAR: entries, hosts, status distribution |
+| `analyze_website` | HTML: title, scripts, stylesheets, URLs, routes, source maps |
+| `inspect_project` | path list: files, languages, manifests, configuration |
+| `generate_report` | picks the analysis that fits the artifact and renders it |
+| `compare_runs` | **not implemented** — one `Unsupported` finding |
 
 ## Example
 
@@ -45,4 +46,4 @@ document: `{"tool","path","ok","findings":[{"claim","certainty","detail"}]}`.
 
 An unreadable path answers a normal result whose finding is `Unsupported` ("artifact not
 read"), not a protocol error: the request was valid, the answer is that nothing could be
-observed.
+observed. Several requests in one stdin stream are answered in order, one line each.

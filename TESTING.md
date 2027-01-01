@@ -2,62 +2,65 @@
 
 ```sh
 blood check .                # type and ownership check of the whole package
-blood test --engine vm .     # 42 tests, no native build needed
-blood test .                 # native run, needs Clang
+blood test --engine vm .     # 68 tests, no native build needed
+blood test .                 # the same 68 tests on the native engine (needs Clang)
 ```
 
 The `--engine vm` engine runs the tests in Blood's BIR VM, so the suite runs on a machine
-without Clang. Every test here is pure: it builds its fixture bytes in the test itself.
+without Clang. Every test is pure: it builds its fixture bytes in the test itself.
 
-| Module | Tests |
-| --- | --- |
-| `core/bytes.blood` | 5 — bounds-checked reads, hex, `cstr`, FNV-1a |
-| `core/json.blood` | 2 — JSON escaping, object/array joining |
-| `evidence/model.blood` | 2 — constructors, certainty counting |
-| `artifacts/identify.blood` | 5 — ELF, PE, Mach-O vs Java, text/data fallback, SQLite |
-| `artifacts/zip.blood` | 3 — stored entry, truncated/non-ZIP refusal, directory entries |
-| `analysis/native.blood` | 4 — ELF64 header summary, truncated refusal, non-native input, name tables |
-| `analysis/android.blood` | 3 — APK inventory, name classification, unreadable container |
-| `analysis/source.blood` | 3 — TypeScript scan, Blood scan, unknown extension |
-| `analysis/tools.blood` | 4 — inspect_artifact, analyze_source, unsupported tool, run_json |
-| `reports/markdown.blood` | 2 — Markdown table escaping, JSON result |
-| `providers/registry.blood` | 2 — availability flags, registry JSON |
-| `mcp/server.blood` | 5 — initialize, tools/list, tools/call, unreadable path, errors |
-| `cli/main.blood` | 2 — help text, version/doctor text |
+| Module | Tests | Covers |
+| --- | --- | --- |
+| `core/bytes.blood` | 5 | bounds-checked reads, hex, `cstr`, FNV-1a |
+| `core/json.blood` | 2 | JSON escaping, object/array joining |
+| `evidence/model.blood` | 2 | constructors, certainty counting |
+| `artifacts/identify.blood` | 5 | ELF, PE, Mach-O vs Java, text/data fallback, SQLite |
+| `artifacts/zip.blood` | 4 | stored entry, truncated/non-ZIP refusal, directory entries, entry bytes |
+| `analysis/native.blood` | 4 | ELF64 header summary, truncated refusal, non-native input, name tables |
+| `analysis/android.blood` | 4 | APK inventory, name classification, unreadable container, DEX header |
+| `analysis/axml.blood` | 5 | binary manifest: package, version, SDK, permissions, components; refusals |
+| `analysis/sqlite.blood` | 5 | header validation, schema walk, columns, refusals, varint |
+| `analysis/har.blood` | 3 | requests, hosts, statuses, times; refusals; URL split |
+| `analysis/html.blood` | 3 | scripts, stylesheets, routes, source maps, empty document |
+| `analysis/strings.blood` | 3 | extraction, sample cap, binary-only input |
+| `analysis/source.blood` | 3 | TypeScript scan, Blood scan, unknown extension |
+| `analysis/project.blood` | 2 | classification, base names, noise directories |
+| `analysis/tools.blood` | 10 | every tool, method stamping, report dispatch, unsupported, JSON |
+| `reports/markdown.blood` | 4 | Markdown table escaping, method column, JSON result |
+| `providers/registry.blood` | 2 | availability flags, registry JSON |
+| `mcp/server.blood` | 5 | initialize, tools/list, tools/call, unreadable path, errors |
+| `cli/main.blood` | 2 | help text, version/doctor text |
 
 ## Fixtures
 
 All fixtures are synthetic and built in code: a 64-byte ELF64 header
-(`analysis.elf64_header_fixture`), a stored ZIP archive (`artifacts.stored_zip_fixture`),
-short source files as strings. No real binary, no malware sample and no user file is
-checked in.
+(`analysis.elf64_header_fixture`), a stored ZIP archive (`artifacts.stored_zip_fixture`), a
+one-page SQLite database (`analysis.sqlite_fixture`), a binary `AndroidManifest.xml`
+(`analysis.axml_fixture`), short HAR, HTML and source strings. No real binary and no user
+file is checked in.
 
 ## Build verification
 
-The binary was built and run on Debian 12 (x86-64) with the Blood 0.0.30 toolchain and
-Clang 18.1.8:
+Built and run on Debian 12 (x86-64) with the Blood 0.0.30 toolchain and Clang 18.1.8:
 
 ```sh
 BLOOD_CC=<clang> blood build . -o fast-rea     # ok: built fastrea.cli.main -> fast-rea
-blood test .                                   # 42 picked, 42 passed, 0 failed (native engine)
-./fast-rea --version                           # fast-rea 0.1.0 (Blood implementation, ...)
-./fast-rea --help
-./fast-rea providers
-./fast-rea doctor
-./fast-rea inspect /usr/bin/true               # the transcript in docs/assets/cli-screenshot.png
+blood test .                                   # 68 picked, 68 passed, 0 failed
+./fast-rea --version
+./fast-rea inspect /usr/bin/true               # ELF: headers, sections, imports, strings
+./fast-rea inspect data.db                     # SQLite: header + schema
+./fast-rea inspect capture.har                 # HAR: hosts, statuses
+./fast-rea inspect index.html                  # HTML: title, assets, routes
+./fast-rea project .                           # directory inventory
+./fast-rea --json inspect data.db
+./fast-rea report index.html -o report.md
 echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ./fast-rea mcp
 ```
-
-The binary is 375 200 bytes. `fast-rea inspect /usr/bin/true` reports 8 findings (7 observed,
-1 unsupported) on the real 35 664-byte ELF binary.
-
-Two defects were found by running the built binary and fixed in the same change: two
-findings interpolated the whole `NativeSummary` instead of `${s.format}`, and the MCP
-`inputSchema` nested `{"path":{"path":{...}}}`.
 
 ## What is not tested
 
 - Real-world binaries beyond `/usr/bin/true` and the synthetic fixtures.
 - Windows and macOS hosts: the build was verified on Linux x86-64 only.
-- The `mcp` verb is exercised with one JSON-RPC line at a time; no MCP client has been
-  connected to it.
+- The `mcp` verb is exercised with JSON-RPC lines on stdin; no MCP client has been connected.
+- Deflate-compressed APK entries were not exercised by a fixture (the reader uses
+  `std.compress.deflate.inflate_raw`).

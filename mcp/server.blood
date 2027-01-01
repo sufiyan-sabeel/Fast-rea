@@ -36,15 +36,15 @@ pub struct Tool {
 /// answers a structured `Unsupported` finding for the ones this build cannot answer.
 pub fn tools() -> Vec<Tool> {
     [
-        Tool { name: "inspect_project".clone(), description: "Inventory a project directory.".clone(), takes_path: true },
-        Tool { name: "analyze_source".clone(), description: "Scan one source file: language, lines, imports, declarations.".clone(), takes_path: true },
-        Tool { name: "inspect_artifact".clone(), description: "Identify one artifact and read its headers, sections and imports.".clone(), takes_path: true },
-        Tool { name: "analyze_android".clone(), description: "Inventory one Android package: entries, DEX files, native libraries, signatures.".clone(), takes_path: true },
-        Tool { name: "analyze_website".clone(), description: "Analyse a website's structure. Not available in this build.".clone(), takes_path: true },
-        Tool { name: "inspect_database".clone(), description: "Read a SQLite schema. Not available in this build.".clone(), takes_path: true },
-        Tool { name: "analyze_network_capture".clone(), description: "Summarise a HAR capture. Not available in this build.".clone(), takes_path: true },
+        Tool { name: "inspect_project".clone(), description: "Inventory a project directory: files, languages, manifests and configuration.".clone(), takes_path: true },
+        Tool { name: "analyze_source".clone(), description: "Scan one source file: language, lines, imports, declarations, function and type names.".clone(), takes_path: true },
+        Tool { name: "inspect_artifact".clone(), description: "Identify one artifact and read its headers, sections, imports, debug sections, relocations and strings.".clone(), takes_path: true },
+        Tool { name: "analyze_android".clone(), description: "Inventory one Android package: entries, DEX header, binary manifest package, SDK levels, permissions and components.".clone(), takes_path: true },
+        Tool { name: "analyze_website".clone(), description: "Scan one HTML document: title, scripts, stylesheets, URLs, routes and source maps.".clone(), takes_path: true },
+        Tool { name: "inspect_database".clone(), description: "Read a SQLite database: header, tables, columns, indexes, views and triggers.".clone(), takes_path: true },
+        Tool { name: "analyze_network_capture".clone(), description: "Summarise a HAR capture: requests, hosts, endpoints and status codes.".clone(), takes_path: true },
         Tool { name: "compare_runs".clone(), description: "Compare two recorded runs. Not available in this build.".clone(), takes_path: true },
-        Tool { name: "generate_report".clone(), description: "Analyse one artifact and render the findings as a report.".clone(), takes_path: true },
+        Tool { name: "generate_report".clone(), description: "Pick the analysis that fits the artifact and render its findings.".clone(), takes_path: true },
     ]
 }
 
